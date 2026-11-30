@@ -120,6 +120,7 @@
         <button id="btn-frames" class="ib" data-icon="frame" title="Frames: add one, jump to one, present them, export them"></button>
         <button id="add-links" class="ib" data-icon="bookmark" title="Bookmarks: a list of links, like a spreadsheet. Paste links into it; each gets its page name and icon"></button>
         <button id="add-todo" class="ib" data-icon="checklist" title="To-do list: a goal and the tasks (and sub-tasks) that get it done"></button>
+        <button id="add-calendar" class="ib board-only" data-icon="calendar" title="Calendar: add a Wiki-style month, 3-month, or full-year calendar frame to the board"></button>
         <span class="hud-hsep"></span>
         <button id="btn-sidebar" class="ib" data-icon="folders" title="Sources: folders and playlists to drag from (`)"></button>
         <button id="btn-favs" class="ib" data-icon="star" title="Favorites: every starred video on this board. Click a name to fly to it. Star a video with ☆ on its title bar."></button>
@@ -502,6 +503,46 @@
     </div>
   </div>
 
+  <div id="cal-dialog" class="modal" hidden>
+    <div class="modal-box cal-dialog-box" role="dialog" aria-label="Add calendar">
+      <div class="modal-title">Add calendar</div>
+      <p class="modal-sub">Adds a Wiki-style calendar frame to the board with exact weekday alignment. Double-click any day to drop a sticky note.</p>
+      <div class="cal-dialog-row">
+        <label class="modal-field">Month
+          <select id="cal-month">
+            <option value="1">January</option><option value="2">February</option><option value="3">March</option>
+            <option value="4">April</option><option value="5">May</option><option value="6">June</option>
+            <option value="7">July</option><option value="8">August</option><option value="9">September</option>
+            <option value="10">October</option><option value="11">November</option><option value="12">December</option>
+          </select>
+        </label>
+        <label class="modal-field">Year<input id="cal-year" type="number" min="1900" max="2100" step="1" value="2026"></label>
+      </div>
+      <div class="cal-dialog-row">
+        <label class="modal-field">Span
+          <select id="cal-span">
+            <option value="1">1 month</option>
+            <option value="3">3 months (row)</option>
+            <option value="12">Full year (12 months)</option>
+          </select>
+        </label>
+        <label class="modal-field">Week starts
+          <select id="cal-weekstart">
+            <option value="0">Sunday (Windows)</option>
+            <option value="1">Monday</option>
+          </select>
+        </label>
+      </div>
+      <label class="modal-field">Day placement
+        <select id="cal-mode">
+          <option value="free">Freeform (drop &amp; resize anywhere)</option>
+          <option value="stack">Neat Stack (auto-stack tiles inside each day)</option>
+        </select>
+      </label>
+      <div class="modal-buttons"><span class="grow"></span><button id="cal-cancel" type="button">Cancel</button><button id="cal-go" type="button" class="primary">Add</button></div>
+    </div>
+  </div>
+
   <template id="tpl-text">
     <div class="tile text-tile">
       <div class="text-bubble"><div class="text-body"></div></div>
@@ -570,6 +611,7 @@
   <script src="lib/rows.js"></script>
   <script src="lib/linktable.js"></script>
   <script src="lib/todolist.js"></script>
+  <script src="lib/calendar.js"></script>
   <script src="lib/clipboard.js"></script>
   <script src="lib/hoverplay.js"></script>
   <script src="lib/scrub.js"></script>

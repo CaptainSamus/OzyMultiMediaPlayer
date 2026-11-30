@@ -2463,6 +2463,12 @@ function applyEntry(entry, dir) {
     if (tiles.includes(entry.tile)) { entry.tile.text = entry[dir]; renderTextTile(entry.tile); updateTextToolbar(); }
   }
   else if (entry.kind === 'frame-title') { if (tiles.includes(entry.tile)) setFrame(entry.tile, { title: entry[dir] }); }
+  else if (entry.kind === 'calendar') {
+    if (tiles.includes(entry.tile)) {
+      if (entry.boards) { entry.tile.board = { ...entry.boards[dir] }; layoutTile(entry.tile); }
+      setCalendar(entry.tile, entry[dir]);
+    }
+  }
   else if (entry.kind === 'todo') { if (tiles.includes(entry.tile)) { if (todoEdit && todoEdit.tile === entry.tile) todoEdit = null; setTodo(entry.tile, entry[dir]); } } // a to-do list (2026-11-17)
   else if (entry.kind === 'sync') applySyncState(entry.group, entry[dir]); // sync points, lining up (2026-11-18)
   else if (entry.kind === 'links') { if (tiles.includes(entry.tile)) { if (linkEdit && linkEdit.tile === entry.tile) finishLinkEdit(false); if (entry.boards) { entry.tile.board = { ...entry.boards[dir] }; layoutTile(entry.tile); } setLinks(entry.tile, entry[dir]); } } // a bookmark block (2026-11-16)
@@ -2511,11 +2517,11 @@ function rememberStart() {
 
 // what stops a move when nothing is pushed (lib/collide.js): not lines (they cross things on
 // purpose) and not frames (they hold things); locked tiles are the background and stop nothing
-function blocksMoves(t) { return !!t.board && t.type !== 'line' && !t.frame; }
+function blocksMoves(t) { return !!t.board && t.type !== 'line' && !t.frame && !t.calendar; }
 function stopObstacles(moving) { return tiles.filter((t) => blocksMoves(t) && !t.locked && !moving.has(t)).map((t) => t.board); }
 
 function resolveOverlaps(fixed) {
-  const list = tiles.filter((t) => t.board && t.type !== 'line' && !t.locked && !t.frame); // (lines cross things on purpose; locked tiles never move; a frame holds things)
+  const list = tiles.filter((t) => t.board && t.type !== 'line' && !t.locked && !t.frame && !t.calendar); // (lines cross things on purpose; locked tiles never move; frames & calendars hold things)
   for (const t of list) {
     if (fixed.has(t)) continue;
     const s = startPos.get(t);
@@ -2810,7 +2816,7 @@ function startResize(tile, corner, e) {
   const fixed = new Set(members || [tile]);
   // Push neighbours off (the standard): growing into something stops where it touches (2026-11-19)
   const fixedList = [...fixed], blockIdx = fixedList.map((t, i) => (blocksMoves(t) ? i : -1)).filter((i) => i >= 0);
-  const stopObst = onBoard && !tile.frame ? stopObstacles(fixed) : [];
+  const stopObst = onBoard && !tile.frame && !tile.calendar ? stopObstacles(fixed) : [];
   const stopBefore = onBoard ? blockIdx.map((i) => ({ ...fixedList[i].board })) : [];
   const stops = (ev) => onBoard && !board.linked && !ev.altKey && stopObst.length > 0 && blockIdx.length > 0;
   const nowRects = () => blockIdx.map((i) => fixedList[i].board);
@@ -2964,6 +2970,7 @@ function attachTileDrag(tile) {
     if (e.target.closest('.handle, input, button, select')) return;
     if (tile.locked && !IS_VIEW) return; // a press on a locked tile is a press on the board: grid's pointerdown draws the lasso
     if (tile.frame && !IS_VIEW && !e.target.closest('.frame-title')) return; // inside a frame too (its title moves it)
+    if (tile.calendar && !IS_VIEW && !e.target.closest('.cal-head')) return; // inside a calendar too (its header moves it)
     if (tile.editing && e.target.closest('.text-body')) return; // put the caret, don't drag the tile
     if (e.target.closest('.lt-ed, .lt-grip')) return; // (a bookmark block's cell being typed in, or a column divider, too)
     if (e.target.closest('.td-edit[contenteditable="plaintext-only"]')) return; // (and a to-do list's words)
@@ -3025,8 +3032,8 @@ function attachTileDrag(tile) {
         // everything selected moves together, non-sticky group or not; a sticky group moves whole
         group = Select.dragSet(tile, [...selection], single, Select.MOVE).filter((t) => !t.locked); // (locked tiles stay put)
         movingSet = new Set(group);
-        // a frame takes what is in it along (2026-11-15)
-        for (const f of [...group]) if (f.frame) for (const c of frameContents(f)) if (!movingSet.has(c)) { group.push(c); movingSet.add(c); }
+        // a frame or calendar takes what is in it along (2026-11-15 / 2026-11-30)
+        for (const f of [...group]) if (f.frame || f.calendar) for (const c of frameContents(f)) if (!movingSet.has(c)) { group.push(c); movingSet.add(c); }
         // an arrow held by a tile that is not moving stays where it is: its ends move it (2026-11-15)
         const held = group.filter((t) => t.type === 'line' && t.ends && t.ends.some((en) => en && !group.some((g) => g.id === en.id)));
         if (held.length) { group = group.filter((t) => !held.includes(t)); movingSet = new Set(group); if (!group.length) setStatus('This arrow is held by what it points at – drag its round ends to move it', 4000); }
@@ -3051,6 +3058,11 @@ function attachTileDrag(tile) {
       } else if (!ev.altKey) {
         const s = snapRect({ x: nx, y: ny, w: bb0.w, h: bb0.h }, movingSet);
         nx = s.x; ny = s.y;
+        if (!group.some((t) => t.calendar || t.frame)) {
+          const gr = applyCalendarGridResist({ x: nx, y: ny, w: bb0.w, h: bb0.h });
+          if (guideV.hidden && gr.snapX !== null) { nx = gr.x; guideV.style.left = (gr.snapX * board.zoom + board.panX) + 'px'; guideV.hidden = false; }
+          if (guideH.hidden && gr.snapY !== null) { ny = gr.y; guideH.style.top = (gr.snapY * board.zoom + board.panY) + 'px'; guideH.hidden = false; }
+        }
       } else hideGuides();
       // const shiftX = nx - bb0.minX, shiftY = ny - bb0.minY; // (before 2026-11-19)
       let shiftX = nx - bb0.minX, shiftY = ny - bb0.minY;
@@ -3067,9 +3079,10 @@ function attachTileDrag(tile) {
         layoutTile(t);
       }
       if (board.linked && !ev.altKey) resolveOverlaps(movingSet);
+      lastDragAlt = !!ev.altKey;
       updateTextToolbar();
     };
-    let ended = false;
+    let ended = false, lastDragAlt = false;
     const onUp = () => {
       if (ended) return; // pointerup, lostpointercapture and a recovery can all arrive
       ended = true;
@@ -3080,6 +3093,9 @@ function attachTileDrag(tile) {
       el.removeEventListener('lostpointercapture', onUp);
       hideGuides();
       if (moving) {
+        if (!lastDragAlt && group.length && !group.some((t) => t.calendar || t.frame)) {
+          applyCalendarStackAfterDrag(group, startPos);
+        }
         finishRects(undoEntry);
         for (const t of group) t.el.classList.remove('dragging');
         document.body.classList.remove('tile-dragging');
@@ -3218,8 +3234,8 @@ function startLasso(e, lockedHit = null) {
       const B = t.board;
       // (a tile the whole lasso lies inside is what it was drawn on, a background: not taken)
       if (B.x <= a.x && B.y <= a.y && B.x + B.w >= b.x && B.y + B.h >= b.y) continue;
-      // (a frame only when all of it is inside the lasso, as in Miro)
-      if (t.frame && !(B.x >= a.x && B.y >= a.y && B.x + B.w <= b.x && B.y + B.h <= b.y)) continue;
+      // (a frame or calendar only when all of it is inside the lasso, as in Miro)
+      if ((t.frame || t.calendar) && !(B.x >= a.x && B.y >= a.y && B.x + B.w <= b.x && B.y + B.h <= b.y)) continue;
       if (B.x < b.x && B.x + B.w > a.x && B.y < b.y && B.y + B.h > a.y) hits.add(t);
     }
     // a sticky group is lassoed as one
@@ -3249,7 +3265,7 @@ grid.addEventListener('pointerdown', (e) => {
   if (!isBoard()) return;
   // a locked tile is part of the board here: a drag on it draws the lasso (or pans), a click selects it
   const lockedHit = IS_VIEW ? null : lockedTileAt(e.target);
-  const onBackground = e.target === grid || e.target === canvas || !!lockedHit || (!IS_VIEW && !!frameBodyAt(e.target));
+  const onBackground = e.target === grid || e.target === canvas || !!lockedHit || (!IS_VIEW && !!(frameBodyAt(e.target) || calendarBodyAt(e.target)));
   if (e.button === 1 || (e.button === 0 && e.altKey) || (e.button === 0 && onBackground && board.hand)) return startPan(e);
   if (e.button === 0 && onBackground) return startLasso(e, lockedHit);
 });
@@ -3264,6 +3280,7 @@ grid.addEventListener('contextmenu', (e) => {
     ['Paste', () => pasteClipboard()], // Ozy's own tiles, or a picture copied elsewhere
     [layout.background === 'light' ? 'Dark board' : 'Light board', () => { setBoardBackground(layout.background === 'light' ? 'dark' : 'light'); setStatus(layout.background === 'light' ? 'Light board (saved with the session)' : 'Dark board'); }, IS_VIEW],
     [(board.linked ? '☑' : '☐') + ' Push neighbours when moving', () => setPushNeighbours(!board.linked), IS_VIEW], // (2026-11-19; off as standard)
+    [(settings && settings.wheelZoom ? '☑' : '☐') + ' Scroll wheel zooms', () => setWheelZoom(!(settings && settings.wheelZoom)), IS_VIEW], // (2026-11-30; on as standard)
   ]);
 });
 // stop Chromium's middle-click autoscroll from fighting the pan
@@ -4798,6 +4815,7 @@ function addTextTile(record = {}) {
     e.stopPropagation();
     // a frame: its title renames it (its own listener); inside it, a new note there, as on the board
     if (tile.frame) { if (!e.target.closest('.frame-title') && isBoard() && !IS_VIEW) createTextTileAt(toCanvas(e.clientX, e.clientY)); return; }
+    if (tile.calendar) { calendarDblClick(tile, e); return; }
     if (tile.links) { linksDblClick(tile, e); return; } // a bookmark block: type in the cell
     if (tile.todo) return; // a to-do list: its words are typed in with one click
     beginTextEdit(tile);
@@ -4805,6 +4823,7 @@ function addTextTile(record = {}) {
   el.addEventListener('contextmenu', (e) => {
     e.preventDefault(); e.stopPropagation();
     if (tile.frame) { showRowMenu(e, frameMenuItems(tile)); return; }
+    if (tile.calendar) { showRowMenu(e, calendarMenuItems(tile)); return; }
     if (tile.links) { showRowMenu(e, linksMenuItems(tile, e)); return; }
     if (tile.todo) { showRowMenu(e, todoMenuItems(tile, e)); return; }
     showRowMenu(e, [['Edit', () => beginTextEdit(tile)], ...stackMenuItems(tile), lockMenuItem(tile), ['Remove', () => removeTile(tile)]]);
@@ -4832,6 +4851,7 @@ function addTextTile(record = {}) {
     h.addEventListener('dblclick', (e) => e.stopPropagation()); // no aspect to reset to
   }
   if (record.frame) setFrame(tile, record.frame); // (2026-11-15)
+  if (record.calendar) setCalendar(tile, record.calendar, { render: false }); // a Wiki-style calendar (2026-11-30)
   if (record.links) setLinks(tile, record.links, { render: false }); // a bookmark block (2026-11-16)
   if (record.todo) setTodo(tile, record.todo, { render: false }); // a to-do list (2026-11-17)
   attachTileDrag(tile);
@@ -4840,6 +4860,7 @@ function addTextTile(record = {}) {
   layoutTile(tile);
   // hidden elements measure 0, so in gallery mode keep the saved height until the board shows it
   if (isBoard()) renderTextTile(tile); else applyTextStyleToEl(tile);
+  if (tile.calendar) renderCalendar(tile);
   updateChrome();
   return tile;
 }
@@ -4849,8 +4870,8 @@ function addTextTile(record = {}) {
 function renderTextTile(tile) {
   applyTextStyleToEl(tile);
   if (tile.culled) { tile.needsMeasure = true; return; } // off the page it measures nothing: done when it is back
-  // a fixed box (sticky note, shape, frame) keeps its size; the text sits in it (shrunk to fit if asked)
-  if (tile.style.box === 'fixed') { layoutTile(tile); if (tile.style.fit) fitTextTile(tile); return; }
+  // a fixed box (sticky note, shape, frame, calendar) keeps its size; the text sits in it (shrunk to fit if asked)
+  if (tile.style.box === 'fixed') { layoutTile(tile); if (tile.calendar) syncCalendarScale(tile); else if (tile.style.fit) fitTextTile(tile); return; }
   const bubble = tile.el.querySelector('.text-bubble');
   // the element is already at its board width, so offsetHeight is the wrapped height
   tile.board.h = Math.max(Math.min(BOARD_MIN_H, tile.style.size * 1.3), bubble.offsetHeight); // (small text, e.g. on a scaled Miro board, gets a box its own size)
@@ -4919,7 +4940,7 @@ function fitTextTile(tile) {
 
 function beginTextEdit(tile) {
   if (IS_VIEW) return;
-  if (!isBoard() || tile.editing || tile.locked || tile.frame || tile.links || tile.todo) return;
+  if (!isBoard() || tile.editing || tile.locked || tile.frame || tile.calendar || tile.links || tile.todo) return;
   for (const t of tiles) if (t !== tile && t.editing) endTextEdit(t); // only one at a time
   tile.editing = true;
   tile.el.classList.add('editing');
@@ -5028,6 +5049,7 @@ function openShapesMenu(anchor) {
   showRowMenu(at, [
     ['Sticky note  (N)', () => addShapeAt('note')],
     ['Frame', () => addFrame()],
+    ['Calendar (this month)', () => addCalendar()],
     ...SHAPE_KINDS.map(([k, label]) => [label, () => addShapeAt(k)]),
   ]);
 }
@@ -5398,7 +5420,7 @@ function drawMiniMap() {
     for (const t of tiles) {
       if (!t.board) continue;
       const b = t.board;
-      c.fillStyle = t.frame ? (light ? 'rgba(0,0,0,0.06)' : 'rgba(255,255,255,0.06)') : t.type === 'line' ? 'rgba(120,120,130,0.8)' : t.type === 'text' ? (light ? 'rgba(200,170,40,0.55)' : 'rgba(255,220,90,0.5)') : (light ? 'rgba(60,60,70,0.55)' : 'rgba(200,200,210,0.5)');
+      c.fillStyle = (t.frame || t.calendar) ? (light ? 'rgba(0,0,0,0.06)' : 'rgba(255,255,255,0.06)') : t.type === 'line' ? 'rgba(120,120,130,0.8)' : t.type === 'text' ? (light ? 'rgba(200,170,40,0.55)' : 'rgba(255,220,90,0.5)') : (light ? 'rgba(60,60,70,0.55)' : 'rgba(200,200,210,0.5)');
       c.fillRect(ox + b.x * k, oy + b.y * k, Math.max(1, b.w * k), Math.max(1, b.h * k));
     }
     const g = gridRect();
@@ -5482,6 +5504,7 @@ const ICON_PATHS = {
   search: 'M10.5 4a6.5 6.5 0 1 0 0 13a6.5 6.5 0 1 0 0-13M15.3 15.3L20 20',
   photosearch: 'M20 10V5H4v14h7M4 15l4-4 3.5 3.5M14 8.5a.5.5 0 1 0 0 .01M17 13a3 3 0 1 0 0 6a3 3 0 1 0 0-6M19.2 18.2L21.5 20.5',
   checklist: 'M3.5 6.5l1.5 1.5 3-3M3.5 12.5l1.5 1.5 3-3M3.5 18.5l1.5 1.5 3-3M11 6.5h9.5M11 12.5h9.5M11 18.5h9.5',
+  calendar: 'M4 6h16v14H4zM8 3v4M16 3v4M4 10h16',
 };
 function iconSvg(name) {
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -6455,6 +6478,470 @@ function todoMenuItems(tile, e) {
 }
 document.getElementById('add-todo').addEventListener('click', () => addTodoBlock(viewCentreWorld()));
 
+// ---------- Wiki-style calendar frames (2026-11-30) ----------
+// A calendar is a fixed background text tile with tile.calendar = { year, month, weekStart, stackMode }.
+// It behaves like a Frame (background layer, lassoable inside, header moves its contents, never pushes
+// neighbours) with exact Gregorian weekday alignment (4, 5, or 6 week rows) and a live toggle between
+// Freeform and Neat Stack placement inside day cells.
+function calendarBodyAt(target) {
+  if (!target || !target.closest || target.closest('button, input, select, textarea, .handle, .cal-head')) return null;
+  const el = target.closest('.tile.is-calendar');
+  const t = el && tiles.find((x) => x.el === el);
+  return t && t.board && !t.editing ? t : null;
+}
+
+function calendarLook() {
+  return TextTile.normalize({
+    font: 'Segoe UI', size: 16, color: '#e8e8ea', align: 'left', valign: 'top',
+    bubble: true, fill: 'transparent', outline: '#00000000', outlineWidth: 0,
+    box: 'fixed', radius: 0, padding: 0,
+  });
+}
+
+function setCalendar(tile, raw, { render = true } = {}) {
+  tile.calendar = raw ? Calendar.normalize(raw) : null;
+  tile.el.classList.toggle('is-calendar', !!tile.calendar);
+  if (!tile.calendar) {
+    const w = tile.el.querySelector('.cal-wrap');
+    if (w) w.remove();
+    return;
+  }
+  tile.text = Calendar.summary(tile.calendar);
+  if (render) renderCalendar(tile);
+}
+
+function syncCalendarScale(tile) {
+  if (!tile || !tile.calendar || !tile.board) return;
+  const wrap = tile.el.querySelector('.cal-wrap');
+  if (!wrap) return;
+  const m = Calendar.metrics(tile.calendar, tile.board);
+  const head = wrap.querySelector('.cal-head');
+  const dow = wrap.querySelector('.cal-dow');
+  if (head) {
+    head.style.height = m.headerPct.toFixed(4) + '%';
+    head.style.fontSize = Math.max(8, Math.min(m.headerH * 0.52, m.cellW * 0.24)).toFixed(2) + 'px';
+  }
+  if (dow) {
+    dow.style.height = m.dowPct.toFixed(4) + '%';
+    dow.style.fontSize = Math.max(7, Math.min(m.dowH * 0.48, m.cellW * 0.13)).toFixed(2) + 'px';
+  }
+  const gridEl = wrap.querySelector('.cal-grid');
+  if (gridEl) {
+    gridEl.style.fontSize = Math.max(8, Math.min(m.cellH * 0.145, m.cellW * 0.135)).toFixed(2) + 'px';
+  }
+}
+
+function renderCalendar(tile) {
+  if (!tile || !tile.calendar) return;
+  const bubble = tile.el.querySelector('.text-bubble');
+  if (!bubble) return;
+  const cal = tile.calendar;
+  const grid = Calendar.monthGrid(cal.year, cal.month, cal.weekStart);
+  const now = new Date();
+  const isThisMonth = now.getFullYear() === cal.year && (now.getMonth() + 1) === cal.month;
+  const todayDay = isThisMonth ? now.getDate() : -1;
+
+  let wrap = bubble.querySelector(':scope > .cal-wrap');
+  if (wrap) wrap.remove();
+  wrap = document.createElement('div');
+  wrap.className = 'cal-wrap';
+
+  const head = document.createElement('div');
+  head.className = 'cal-head';
+  head.title = 'Drag to move this calendar and everything on its days';
+
+  const leftCtrl = document.createElement('div');
+  leftCtrl.className = 'cal-controls';
+  const prevBtn = document.createElement('button');
+  prevBtn.type = 'button';
+  prevBtn.className = 'cal-btn';
+  prevBtn.textContent = '+ Prev';
+  prevBtn.title = 'Add the previous month to the left';
+  prevBtn.addEventListener('pointerdown', (e) => e.stopPropagation());
+  prevBtn.addEventListener('click', (e) => { e.stopPropagation(); addAdjacentCalendar(tile, -1); });
+  leftCtrl.appendChild(prevBtn);
+
+  const titleEl = document.createElement('div');
+  titleEl.className = 'cal-title';
+  titleEl.textContent = Calendar.title(cal);
+
+  const rightCtrl = document.createElement('div');
+  rightCtrl.className = 'cal-controls';
+  const modeBtn = document.createElement('button');
+  modeBtn.type = 'button';
+  modeBtn.className = 'cal-btn' + (cal.stackMode === 'stack' ? ' on' : '');
+  modeBtn.textContent = cal.stackMode === 'stack' ? 'Neat Stack' : 'Freeform';
+  modeBtn.title = cal.stackMode === 'stack'
+    ? 'Neat Stack is ON: tiles dropped on a day stack neatly (hold Alt to place freely). Click to switch to Freeform.'
+    : 'Freeform mode: place and resize tiles anywhere on days. Click to switch to Neat Stack.';
+  modeBtn.addEventListener('pointerdown', (e) => e.stopPropagation());
+  modeBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    toggleCalendarStackMode(tile);
+  });
+
+  const nextBtn = document.createElement('button');
+  nextBtn.type = 'button';
+  nextBtn.className = 'cal-btn';
+  nextBtn.textContent = '+ Next';
+  nextBtn.title = 'Add the next month to the right';
+  nextBtn.addEventListener('pointerdown', (e) => e.stopPropagation());
+  nextBtn.addEventListener('click', (e) => { e.stopPropagation(); addAdjacentCalendar(tile, 1); });
+
+  rightCtrl.appendChild(modeBtn);
+  rightCtrl.appendChild(nextBtn);
+  head.appendChild(leftCtrl);
+  head.appendChild(titleEl);
+  head.appendChild(rightCtrl);
+  wrap.appendChild(head);
+
+  const dowRow = document.createElement('div');
+  dowRow.className = 'cal-dow';
+  for (const name of grid.dayNames) {
+    const dc = document.createElement('div');
+    dc.className = 'cal-dow-cell';
+    dc.textContent = name;
+    dowRow.appendChild(dc);
+  }
+  wrap.appendChild(dowRow);
+
+  const gridEl = document.createElement('div');
+  gridEl.className = 'cal-grid';
+  gridEl.style.gridTemplateRows = `repeat(${grid.weeks}, 1fr)`;
+  for (const cell of grid.cells) {
+    const ce = document.createElement('div');
+    ce.className = 'cal-cell';
+    if (cell.row === grid.weeks - 1) ce.classList.add('is-last-row');
+    if (cell.day === null) {
+      ce.classList.add('is-empty');
+    } else {
+      ce.dataset.day = String(cell.day);
+      if (cell.isWeekend) ce.classList.add('is-weekend');
+      if (cell.day === todayDay) ce.classList.add('is-today');
+      const num = document.createElement('span');
+      num.className = 'cal-num';
+      num.textContent = String(cell.day);
+      ce.appendChild(num);
+    }
+    gridEl.appendChild(ce);
+  }
+  wrap.appendChild(gridEl);
+  bubble.appendChild(wrap);
+  syncCalendarScale(tile);
+}
+
+function calendarDayTiles(calTile, day) {
+  if (!calTile || !calTile.calendar || !calTile.board) return [];
+  const cell = Calendar.cellRect(calTile.calendar, calTile.board, day);
+  if (!cell) return [];
+  return tiles.filter((t) => {
+    if (t === calTile || !t.board || t.locked || t.frame || t.calendar || t.type === 'line') return false;
+    const cx = t.board.x + t.board.w / 2;
+    const cy = t.board.y + t.board.h / 2;
+    return cx >= cell.x && cx < cell.x + cell.w && cy >= cell.y && cy < cell.y + cell.h;
+  });
+}
+
+function stackCalendarDay(calTile, day) {
+  if (!calTile || !calTile.calendar || !calTile.board) return;
+  const cell = Calendar.cellRect(calTile.calendar, calTile.board, day);
+  if (!cell) return;
+  const dayTiles = calendarDayTiles(calTile, day);
+  if (!dayTiles.length) return;
+  const padX = Math.max(4, cell.w * 0.05);
+  const innerW = Math.max(24, cell.w - padX * 2);
+
+  // Measure wrapped height for auto-height text tiles at the target day-cell width first
+  for (const t of dayTiles) {
+    if (t.type === 'text' && t.freeAspect && t.style && t.style.box !== 'fixed') {
+      t.board.w = innerW;
+      layoutTile(t);
+      renderTextTile(t);
+    }
+  }
+  const items = dayTiles.map((t) => ({
+    id: t.id, w: t.board.w, h: t.board.h, y: t.board.y,
+    aspect: t.aspect, freeAspect: !!t.freeAspect,
+  }));
+  const placed = Calendar.stackLayout(cell, items);
+  const byId = new Map(dayTiles.map((t) => [t.id, t]));
+  for (const p of placed) {
+    const t = byId.get(p.id);
+    if (!t) continue;
+    t.board.x = p.x;
+    t.board.y = p.y;
+    t.board.w = p.w;
+    t.board.h = p.h;
+    layoutTile(t);
+    if (t.type === 'text' && t.freeAspect && t.style && t.style.box === 'fixed' && t.style.fit) fitTextTile(t);
+  }
+}
+
+function tidyCalendar(calTile, { recordUndo = false } = {}) {
+  if (!calTile || !calTile.calendar || !calTile.board) return;
+  const days = Calendar.daysInMonth(calTile.calendar.year, calTile.calendar.month);
+  const entry = recordUndo ? recordMove(tiles.filter((t) => t.board), 'tidy calendar days') : null;
+  for (let d = 1; d <= days; d++) stackCalendarDay(calTile, d);
+  if (entry) finishRects(entry);
+}
+
+function applyCalendarStackAfterDrag(group, startPos) {
+  const stackCals = tiles.filter((t) => t.calendar && t.board && t.calendar.stackMode === 'stack');
+  if (!stackCals.length) return;
+  const touched = new Map(); // calTile -> Set<day>
+  const mark = (calTile, day) => {
+    if (!touched.has(calTile)) touched.set(calTile, new Set());
+    touched.get(calTile).add(day);
+  };
+  for (const t of group) {
+    if (!t.board || t.locked || t.frame || t.calendar || t.type === 'line') continue;
+    const s = startPos.get(t);
+    const ecx = t.board.x + t.board.w / 2, ecy = t.board.y + t.board.h / 2;
+    const scx = s ? s.x + s.w / 2 : null, scy = s ? s.y + s.h / 2 : null;
+    for (const calTile of stackCals) {
+      if (scx !== null) {
+        const fromCell = Calendar.cellAt(calTile.calendar, calTile.board, scx, scy);
+        if (fromCell) mark(calTile, fromCell.day);
+      }
+      const toCell = Calendar.cellAt(calTile.calendar, calTile.board, ecx, ecy);
+      if (toCell) mark(calTile, toCell.day);
+    }
+  }
+  for (const [calTile, days] of touched) {
+    for (const d of days) stackCalendarDay(calTile, d);
+  }
+}
+
+function applyCalendarGridResist(rect) {
+  const thresh = 16 / Math.max(board.zoom, 0.01);
+  let bestX = rect.x, bestY = rect.y, snapX = null, snapY = null;
+  let minDx = Infinity, minDy = Infinity;
+  for (const calTile of tiles) {
+    if (!calTile.calendar || !calTile.board || calTile.calendar.gridResist === false) continue;
+    const r = Calendar.gridResistRect(calTile.calendar, calTile.board, rect, thresh);
+    if (r.snapX !== null) {
+      const dx = Math.abs(r.x - rect.x);
+      if (dx < minDx) { minDx = dx; bestX = r.x; snapX = r.snapX; }
+    }
+    if (r.snapY !== null) {
+      const dy = Math.abs(r.y - rect.y);
+      if (dy < minDy) { minDy = dy; bestY = r.y; snapY = r.snapY; }
+    }
+  }
+  return { x: bestX, y: bestY, snapX, snapY };
+}
+
+function toggleCalendarGridResist(tile) {
+  if (IS_VIEW || !tile || !tile.calendar || tile.locked) return;
+  const before = Calendar.clone(tile.calendar);
+  const next = Calendar.clone(tile.calendar);
+  next.gridResist = !(next.gridResist !== false);
+  setCalendar(tile, next);
+  undoStack.push({
+    kind: 'calendar',
+    label: next.gridResist ? 'calendar: grid resistance on' : 'calendar: grid resistance off',
+    tile, before, after: Calendar.clone(next),
+  });
+  setStatus(next.gridResist
+    ? `${Calendar.title(next)}: Grid resistance on (tiles gently catch on day borders; hold Alt to bypass)`
+    : `${Calendar.title(next)}: Grid resistance off`, 3500);
+}
+
+function toggleCalendarStackMode(tile) {
+  if (IS_VIEW || !tile || !tile.calendar || tile.locked) return;
+  const before = Calendar.clone(tile.calendar);
+  const next = Calendar.clone(tile.calendar);
+  next.stackMode = next.stackMode === 'stack' ? 'free' : 'stack';
+  setCalendar(tile, next);
+  undoStack.push({ kind: 'calendar', label: next.stackMode === 'stack' ? 'calendar: neat stack' : 'calendar: freeform', tile, before, after: Calendar.clone(next) });
+  if (next.stackMode === 'stack') {
+    tidyCalendar(tile, { recordUndo: true });
+    setStatus(`${Calendar.title(next)}: Neat Stack on (hold Alt while dropping to place freely)`, 3500);
+  } else {
+    setStatus(`${Calendar.title(next)}: Freeform mode`, 2500);
+  }
+}
+
+function toggleCalendarWeekStart(tile) {
+  if (IS_VIEW || !tile || !tile.calendar || tile.locked) return;
+  const before = Calendar.clone(tile.calendar);
+  const beforeBoard = { ...tile.board };
+  const m = Calendar.metrics(before, beforeBoard);
+  const next = Calendar.clone(tile.calendar);
+  next.weekStart = next.weekStart === 1 ? 0 : 1;
+  const newWeeks = Calendar.monthGrid(next.year, next.month, next.weekStart).weeks;
+  tile.board.h = Math.round((Calendar.HEADER_UNITS + Calendar.DOW_UNITS + newWeeks) * m.cellH);
+  setCalendar(tile, next);
+  layoutTile(tile);
+  undoStack.push({
+    kind: 'calendar',
+    label: next.weekStart === 1 ? 'calendar: week starts Monday' : 'calendar: week starts Sunday',
+    tile, before, after: Calendar.clone(next),
+    boards: { before: beforeBoard, after: { ...tile.board } },
+  });
+}
+
+function calendarDblClick(tile, e) {
+  if (!isBoard() || IS_VIEW || !tile.calendar || !tile.board) return;
+  if (e.target.closest('.cal-head, button')) return;
+  const pt = toCanvas(e.clientX, e.clientY);
+  const cell = Calendar.cellAt(tile.calendar, tile.board, pt.x, pt.y);
+  if (!cell) return;
+  const padX = Math.max(4, cell.w * 0.05);
+  const noteW = Math.max(40, cell.w - padX * 2);
+  const fontSize = Math.max(10, Math.min(28, Math.round(cell.w * 0.085)));
+  const noteStyle = TextTile.normalize({
+    font: 'Segoe UI', size: fontSize, color: '#1a1a1a', align: 'left',
+    bubble: true, fill: '#ffd166', outline: '#00000022', outlineWidth: 1,
+    radius: Math.max(4, Math.round(fontSize * 0.35)),
+    padding: Math.max(6, Math.round(fontSize * 0.45)),
+  });
+  let nx = cell.x + padX;
+  let ny = Math.max(cell.bodyY + 4, Math.min(pt.y - fontSize, cell.y + cell.h - fontSize * 2));
+  if (tile.calendar.stackMode === 'stack') {
+    const existing = calendarDayTiles(tile, cell.day);
+    const lowest = existing.reduce((acc, t) => Math.max(acc, t.board.y + t.board.h), cell.bodyY);
+    ny = lowest + Math.max(4, cell.h * 0.04);
+  }
+  const note = addTextTile({ text: '', style: noteStyle, board: { x: nx, y: ny, w: noteW, h: fontSize * 2.2 } });
+  if (!note) return;
+  note.isNew = true;
+  selectOnly(note);
+  beginTextEdit(note);
+}
+
+function addCalendar({ year, month, weekStart = 0, stackMode = 'free', span = 1, at = null, cellW = null, cellH = null } = {}) {
+  if (!isBoard() || IS_VIEW) return [];
+  const now = new Date();
+  const baseY = year || now.getFullYear();
+  const baseM = month || (now.getMonth() + 1);
+  const cw = cellW || Math.round(Calendar.DEFAULT_CELL_W / Math.min(board.zoom, 1));
+  const ch = cellH || Math.round(Calendar.DEFAULT_CELL_H / Math.min(board.zoom, 1));
+  const count = Math.max(1, Math.min(12, Math.trunc(span) || 1));
+  const cols = count === 12 ? 4 : count;
+  const rows = Math.ceil(count / cols);
+  const gapX = Math.round(cw * 0.35);
+  const gapY = Math.round(ch * 0.45);
+  const monthW = Math.round(7 * cw);
+  const maxMonthH = Math.round((Calendar.HEADER_UNITS + Calendar.DOW_UNITS + 6) * ch);
+  const totalW = cols * monthW + (cols - 1) * gapX;
+  const totalH = rows * maxMonthH + (rows - 1) * gapY;
+  const center = at || viewCentreWorld();
+  const originX = center.x - totalW / 2;
+  const originY = center.y - totalH / 2;
+
+  const added = [];
+  for (let i = 0; i < count; i++) {
+    const ym = Calendar.stepMonth(baseY, baseM, i);
+    const sz = Calendar.defaultSize(ym.year, ym.month, weekStart, cw, ch);
+    const col = i % cols;
+    const row = Math.floor(i / cols);
+    const box = {
+      x: Math.round(originX + col * (monthW + gapX)),
+      y: Math.round(originY + row * (maxMonthH + gapY)),
+      w: sz.w,
+      h: sz.h,
+    };
+    const cal = Calendar.normalize({ year: ym.year, month: ym.month, weekStart, stackMode });
+    const tile = addTextTile({ text: Calendar.summary(cal), style: calendarLook(), board: box, calendar: cal });
+    if (!tile) continue;
+    sendToBack(tile);
+    added.push(tile);
+  }
+  if (added.length) {
+    clearSelection();
+    for (const t of added) setSelected(t, true);
+    selectionStatus();
+    recordAdd(added, added.length === 1 ? `add ${Calendar.title(added[0].calendar)}` : `add ${added.length} months`);
+  }
+  return added;
+}
+
+function addAdjacentCalendar(tile, delta) {
+  if (!isBoard() || IS_VIEW || !tile || !tile.calendar || !tile.board) return null;
+  const cal = tile.calendar;
+  const m = Calendar.metrics(cal, tile.board);
+  const ym = Calendar.stepMonth(cal.year, cal.month, delta);
+  const sz = Calendar.defaultSize(ym.year, ym.month, cal.weekStart, m.cellW, m.cellH);
+  const gap = Math.round(m.cellW * 0.25);
+  const x = delta < 0 ? Math.round(tile.board.x - sz.w - gap) : Math.round(tile.board.x + tile.board.w + gap);
+  const box = { x, y: Math.round(tile.board.y), w: sz.w, h: sz.h };
+  const nextCal = Calendar.normalize({ year: ym.year, month: ym.month, weekStart: cal.weekStart, stackMode: cal.stackMode, gridResist: cal.gridResist });
+  const nextTile = addTextTile({ text: Calendar.summary(nextCal), style: calendarLook(), board: box, calendar: nextCal });
+  if (!nextTile) return null;
+  sendToBack(nextTile);
+  selectOnly(nextTile);
+  recordAdd([nextTile], `add ${Calendar.title(nextCal)}`);
+  return nextTile;
+}
+
+function calendarMenuItems(tile) {
+  const cal = tile.calendar;
+  const isStack = cal.stackMode === 'stack';
+  const hasResist = cal.gridResist !== false;
+  return [
+    [isStack ? 'Switch to Freeform mode' : 'Switch to Neat Stack mode', () => toggleCalendarStackMode(tile), tile.locked],
+    [(hasResist ? '☑' : '☐') + ' Grid resistance', () => toggleCalendarGridResist(tile), tile.locked],
+    ['Tidy days now', () => tidyCalendar(tile, { recordUndo: true }), tile.locked],
+    [cal.weekStart === 1 ? 'Week starts Sunday (Windows)' : 'Week starts Monday', () => toggleCalendarWeekStart(tile), tile.locked],
+    ['Add previous month (+ Prev)', () => addAdjacentCalendar(tile, -1)],
+    ['Add next month (+ Next)', () => addAdjacentCalendar(tile, 1)],
+    ['Select what is in it', () => { clearSelection(); for (const t of frameContents(tile)) setSelected(t, true); selectionStatus(); }],
+    lockMenuItem(tile),
+    ['Remove', () => removeTile(tile)],
+  ];
+}
+
+function openCalendarDialog() {
+  if (!isBoard() || IS_VIEW) return;
+  const dlg = document.getElementById('cal-dialog');
+  if (!dlg) return;
+  const now = new Date();
+  document.getElementById('cal-month').value = String(now.getMonth() + 1);
+  document.getElementById('cal-year').value = String(now.getFullYear());
+  document.getElementById('cal-span').value = '1';
+  document.getElementById('cal-weekstart').value = '0';
+  document.getElementById('cal-mode').value = 'free';
+  dlg.hidden = false;
+  document.getElementById('cal-month').focus();
+}
+
+(() => {
+  const dlg = document.getElementById('cal-dialog');
+  if (dlg) {
+    const close = () => { dlg.hidden = true; };
+    document.getElementById('cal-cancel').addEventListener('click', close);
+    dlg.addEventListener('click', (e) => { if (e.target === dlg) close(); });
+    dlg.addEventListener('keydown', (e) => { if (e.key === 'Escape') { e.stopPropagation(); close(); } });
+    document.getElementById('cal-go').addEventListener('click', () => {
+      const month = Number(document.getElementById('cal-month').value) || 1;
+      const year = Number(document.getElementById('cal-year').value) || new Date().getFullYear();
+      const span = Number(document.getElementById('cal-span').value) || 1;
+      const weekStart = Number(document.getElementById('cal-weekstart').value) === 1 ? 1 : 0;
+      const stackMode = document.getElementById('cal-mode').value === 'stack' ? 'stack' : 'free';
+      close();
+      addCalendar({ year, month, weekStart, stackMode, span });
+    });
+  }
+  const btn = document.getElementById('add-calendar');
+  if (btn) {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (!isBoard() || IS_VIEW) return;
+      const now = new Date();
+      const y = now.getFullYear(), m = now.getMonth() + 1;
+      const r = btn.getBoundingClientRect();
+      showRowMenu({ clientX: r.right + 6, clientY: r.top }, [
+        [`This month (${Calendar.MONTH_NAMES[m - 1]} ${y})`, () => addCalendar({ year: y, month: m, span: 1 })],
+        ['Next 3 months', () => addCalendar({ year: y, month: m, span: 3 })],
+        [`Full year (${y})`, () => addCalendar({ year: y, month: 1, span: 12 })],
+        [`Full year (${y + 1})`, () => addCalendar({ year: y + 1, month: 1, span: 12 })],
+        ['Pick month & year…', () => openCalendarDialog()],
+      ]);
+    });
+  }
+})();
+
 // ---------- search: Ozy's features, and the pictures and videos (Mark, 2026-11-17) ----------
 // Two searches that look nothing alike on purpose.
 // ⌕ Search features (Ctrl+K, the top of the left rail): every button and menu item in the panels
@@ -6490,7 +6977,7 @@ const FEATURE_EXTRA = [
 const FEATURE_WORDS = {
   'btn-hand': 'pan move scroll drag around', 'add-text': 'type words write label', 'add-shape': 'rectangle circle square triangle star sticky note post-it',
   'add-line': 'arrow connector divider rule', 'btn-pen': 'draw sketch freehand highlighter brush', 'btn-frames': 'section area slides present export pdf',
-  'add-links': 'links urls websites web favourites tier', 'add-todo': 'tasks checklist todo to do goals plan', 'btn-sidebar': 'folders files library browse import',
+  'add-links': 'links urls websites web favourites tier', 'add-todo': 'tasks checklist todo to do goals plan', 'add-calendar': 'calendar month year schedule dates planner wiki', 'btn-sidebar': 'folders files library browse import',
   'btn-favs': 'starred star best', 'btn-map': 'minimap overview navigator', 'btn-fit': 'zoom fit all everything whole board', 'zoom-in': 'bigger magnify closer',
   'zoom-out': 'smaller further', 'btn-clear': 'delete remove everything empty new', 'btn-save': 'store keep', 'btn-tidy': 'arrange align organise organize rows grid',
   'btn-mute-all': 'sound audio silence quiet volume', 'btn-loop-all': 'repeat', 'btn-link': 'push neighbours overlap',
@@ -6726,7 +7213,7 @@ let textToolbar = null;   // { el, ...controls }
 let colorPop = null;
 let styleTimer = null, styleBefores = null;
 
-function selectedTextTiles() { return [...selection].filter((t) => t.type === 'text' && tiles.includes(t) && !t.locked && !t.links && !t.todo); } // (a bookmark block or to-do list has no text style bar)
+function selectedTextTiles() { return [...selection].filter((t) => t.type === 'text' && tiles.includes(t) && !t.locked && !t.links && !t.todo && !t.calendar); } // (a bookmark block, to-do list, or calendar has no text style bar)
 
 function applyTextStyle(patch, { debounce = false } = {}) {
   const list = selectedTextTiles();
@@ -7223,7 +7710,7 @@ function attachTargetAt(clientX, clientY, exclude) {
     const te = el.closest && el.closest('.tile');
     if (!te) continue;
     const t = tiles.find((x) => x.el === te);
-    if (!t || t === exclude || t.type === 'line' || t.frame || t.locked || !t.board) continue;
+    if (!t || t === exclude || t.type === 'line' || t.frame || t.calendar || t.locked || !t.board) continue;
     return t;
   }
   return null;
@@ -7371,7 +7858,7 @@ function levelGuides() {
 }
 const isLevelLine = (t) => { const sb = t && t.type === 'line' ? snapBoxOf(t) : null; return !!sb && sb.axis === 'h'; };
 function rowItems({ picturesOnly = false } = {}) {
-  return tiles.filter((t) => t.board && !t.rotation && !t.locked && !t.frame && t.type !== 'line' && (t.type === 'text' ? !picturesOnly : (picturesOnly ? t.type === 'image' : t.aspect > 0)))
+  return tiles.filter((t) => t.board && !t.rotation && !t.locked && !t.frame && !t.calendar && t.type !== 'line' && (t.type === 'text' ? !picturesOnly : (picturesOnly ? t.type === 'image' : t.aspect > 0)))
     .map((t) => ({ id: t.id, kind: t.type === 'text' ? 'text' : 'picture', board: { ...t.board }, aspect: t.aspect, crop: t.crop || null }));
 }
 function rowsPicked(tile) { return linesFor(tile).filter(isLevelLine).map((t) => t.id); }
@@ -8224,7 +8711,7 @@ function collectSession() {
       board: t.board ? { x: t.board.x, y: t.board.y, w: t.board.w, h: t.board.h } : null,
     } : t.type === 'text' ? {
       // a text tile is only its words, its look and its box; older builds skip it (no path)
-      type: 'text', text: t.text, style: { ...t.style }, ...(t.frame ? { frame: { ...t.frame } } : {}), ...(t.links ? { links: LinkTable.clone(t.links) } : {}), ...(t.todo ? { todo: TodoList.clone(t.todo) } : {}),
+      type: 'text', text: t.text, style: { ...t.style }, ...(t.frame ? { frame: { ...t.frame } } : {}), ...(t.calendar ? { calendar: Calendar.clone(t.calendar) } : {}), ...(t.links ? { links: LinkTable.clone(t.links) } : {}), ...(t.todo ? { todo: TodoList.clone(t.todo) } : {}),
       board: t.board ? { x: t.board.x, y: t.board.y, w: t.board.w, h: t.board.h } : null,
     } : t.type === 'sequence' ? {
       // image sequence: folder + run description + its look; the decoded-frame cache is found again by key
@@ -8884,13 +9371,15 @@ modeEl.addEventListener('click', (e) => {
 });
 
 const wheelZoomEl = document.getElementById('wheel-zoom');
-wheelZoomEl.addEventListener('change', () => {
-  settings.wheelZoom = wheelZoomEl.checked;
+function setWheelZoom(on) {
+  settings.wheelZoom = !!on;
+  if (wheelZoomEl) wheelZoomEl.checked = settings.wheelZoom;
   saveSettings();
   setStatus(settings.wheelZoom
-    ? 'Wheel zoom on: the wheel zooms (Shift+wheel scrolls, middle-mouse pans)'
-    : 'Wheel zoom off: the wheel scrolls and pans again (Ctrl+wheel still zooms)');
-});
+    ? 'Scroll wheel zoom on: the wheel zooms (Shift+wheel scrolls, middle-mouse pans)'
+    : 'Scroll wheel zoom off: the wheel scrolls and pans normally (Ctrl+wheel still zooms)');
+}
+wheelZoomEl.addEventListener('change', () => setWheelZoom(wheelZoomEl.checked));
 
 zoomEl.addEventListener('input', () => {
   if (isBoard()) zoomAtCenter(sliderToZoom(Number(zoomEl.value)));
