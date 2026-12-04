@@ -4127,6 +4127,7 @@ function removeTile(tile, { record = true } = {}) {
   }
   if (tile.destroy) tile.destroy();
   tile.el.remove();
+  if (tile.todo && tile.todo.dueDate) scheduleRefreshCalendars();
   updateChrome();
   markOnBoard();
   renderTimeline();
@@ -6374,6 +6375,7 @@ function setTodo(tile, todo, { render = true } = {}) {
   addEdgeHandles(tile);
   renderTodo(tile);
   if (render && tile.el.isConnected && isBoard()) renderTextTile(tile);
+  if (tile.el.isConnected) scheduleRefreshCalendars();
 }
 // one change as one undo step; fn changes the copy it gets and returns what it made (falsy: nothing)
 function changeTodo(tile, label, fn) {
@@ -6394,7 +6396,10 @@ function commitTodoText() {
   if (!tiles.includes(e.tile) || !e.tile.todo) return;
   e.tile.todo = TodoList.normalize(e.tile.todo); // (trims the title)
   e.tile.text = TodoList.summary(e.tile.todo);
-  if (JSON.stringify(e.before) !== JSON.stringify(e.tile.todo)) undoStack.push({ kind: 'todo', label: e.id === 'title' ? 'rename goal' : 'edit task', tile: e.tile, before: e.before, after: TodoList.clone(e.tile.todo) });
+  if (JSON.stringify(e.before) !== JSON.stringify(e.tile.todo)) {
+    undoStack.push({ kind: 'todo', label: e.id === 'title' ? 'rename goal' : 'edit task', tile: e.tile, before: e.before, after: TodoList.clone(e.tile.todo) });
+    if (e.tile.todo.dueDate) scheduleRefreshCalendars();
+  }
 }
 function todoLook() {
   const z = board.zoom, dark = layout.background !== 'light';
@@ -6459,6 +6464,9 @@ function renderTodo(tile) {
   root.style.fontFamily = s.font;
   root.style.color = s.color;
   root.style.setProperty('--td-color', m.color || TODO_DEFAULT_COLOR);
+  // Tint the entire to-do block when an urgency / list color is set
+  tile.el.classList.toggle('td-has-urgency', !!m.color);
+  tile.el.style.setProperty('--td-urgency', m.color || '');
   { const mm = /^#?([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})/i.exec(s.fill || ''); root.classList.toggle('td-dark', !!mm && (0.299 * parseInt(mm[1], 16) + 0.587 * parseInt(mm[2], 16) + 0.114 * parseInt(mm[3], 16)) < 128); }
   const mk = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
   const editable = (el, id, text, ph) => {
@@ -6467,7 +6475,29 @@ function renderTodo(tile) {
     return el;
   };
   const head = mk('div', 'td-head');
-  head.appendChild(editable(mk('div', 'td-title'), 'title', m.title, 'What is the goal?'));
+  const headTop = mk('div', 'td-head-top');
+  headTop.appendChild(editable(mk('div', 'td-title'), 'title', m.title, 'What is the goal?'));
+  if (can) {
+    const actions = mk('div', 'td-head-actions');
+    const dueInfo = m.dueDate ? TodoList.formatDue(m.dueDate) : null;
+    const dueBtn = mk('button', 'td-due-pill' + (dueInfo ? (dueInfo.status === 'overdue' ? ' is-overdue' : (dueInfo.status === 'today' ? ' is-today' : '')) : ' is-unset'));
+    dueBtn.type = 'button';
+    dueBtn.title = dueInfo
+      ? `Goal end date: ${dueInfo.iso} (shows on matching calendar on this board). Click to change.`
+      : 'Set desired goal end date (shows a deadline widget on any matching calendar on this board)';
+    dueBtn.textContent = dueInfo ? `🏁 ${dueInfo.rel}` : '🏁 End date';
+    const urg = TodoList.urgencyOf(m.color);
+    const pill = mk('button', 'td-urg-pill' + (m.color ? '' : ' is-unset'));
+    pill.type = 'button';
+    pill.title = 'Set block urgency / color (Deep Red = Critical → Teal = Chill)';
+    pill.append(mk('span', 'td-urg-dot'), mk('span', '', urg ? urg.label : (m.color ? 'Custom' : 'Urgency')));
+    const sortBtn = mk('button', 'td-sort-btn', '⇅');
+    sortBtn.type = 'button';
+    sortBtn.title = 'Sort tasks by urgency (Deep Red → Teal)';
+    actions.append(dueBtn, pill, sortBtn);
+    headTop.appendChild(actions);
+  }
+  head.appendChild(headTop);
   const p = TodoList.progress(m.items);
   const prog = mk('div', 'td-prog');
   const pct = p.total ? Math.round((p.done / p.total) * 100) : 0;
@@ -6482,6 +6512,12 @@ function renderTodo(tile) {
     if (it.done) row.classList.add('done');
     if (it.color) { row.classList.add('colored'); row.style.setProperty('--c', it.color); }
     if (it.kids.length) row.classList.add('has-kids');
+    if (can) {
+      const grip = mk('button', 'td-grip', '⋮⋮');
+      grip.type = 'button';
+      grip.title = 'Drag to move this task up or down';
+      row.appendChild(grip);
+    }
     if (it.kids.length) { const f = mk('button', 'td-fold', it.open ? '▾' : '▸'); f.title = it.open ? 'Fold its sub-tasks away' : 'Show its sub-tasks'; row.appendChild(f); }
     else row.appendChild(mk('span', 'td-fold-sp'));
     const box = mk('button', 'td-check');
@@ -6494,10 +6530,12 @@ function renderTodo(tile) {
     if (it.kids.length) { const kp = TodoList.progress(it.kids); row.appendChild(mk('span', 'td-kcount', `${kp.done}/${kp.total}`)); }
     if (can) {
       const tools = mk('span', 'td-tools');
+      const up = mk('button', 'td-up', '↑'); up.type = 'button'; up.title = 'Move task up (Alt+↑)';
+      const dn = mk('button', 'td-down', '↓'); dn.type = 'button'; dn.title = 'Move task down (Alt+↓)';
       const add = mk('button', 'td-addsub'); add.title = 'Add a sub-task'; add.appendChild(iconSvg('plus'));
-      const col = mk('button', 'td-color'); col.title = 'Colour'; col.appendChild(mk('span', 'td-dot'));
+      const col = mk('button', 'td-color'); col.title = 'Task urgency / colour'; col.appendChild(mk('span', 'td-dot'));
       const del = mk('button', 'td-del'); del.title = it.kids.length ? 'Delete it and its sub-tasks' : 'Delete'; del.appendChild(iconSvg('close'));
-      tools.append(add, col, del);
+      tools.append(up, dn, add, col, del);
       row.appendChild(tools);
     }
     list.appendChild(row);
@@ -6518,12 +6556,83 @@ function wireTodo(tile, root) {
     if (!btn) return;
     e.stopPropagation();
     const id = rowId(btn);
-    if (btn.classList.contains('td-check')) changeTodo(tile, 'tick', (m) => TodoList.toggle(m, id));
+    if (btn.classList.contains('td-due-pill')) openTodoDuePop(tile, btn);
+    else if (btn.classList.contains('td-urg-pill')) openTodoUrgencyPop(tile, null, btn);
+    else if (btn.classList.contains('td-sort-btn')) {
+      const changed = changeTodo(tile, 'sort by urgency', (m) => TodoList.sortByUrgency(m));
+      setStatus(changed ? 'Tasks sorted by urgency (Deep Red → Teal)' : 'Tasks are already in urgency order', 2500);
+    }
+    else if (btn.classList.contains('td-up')) changeTodo(tile, 'move task up', (m) => TodoList.move(m, id, -1));
+    else if (btn.classList.contains('td-down')) changeTodo(tile, 'move task down', (m) => TodoList.move(m, id, 1));
+    else if (btn.classList.contains('td-check')) changeTodo(tile, 'tick', (m) => TodoList.toggle(m, id));
     else if (btn.classList.contains('td-fold')) changeTodo(tile, 'fold', (m) => TodoList.setOpen(m, id));
     else if (btn.classList.contains('td-addsub')) { const n = changeTodo(tile, 'add sub-task', (m) => TodoList.addChild(m, id, '')); if (n) focusTodo(tile, n, 0); else setStatus('That is as deep as sub-tasks go', 3000); }
     else if (btn.classList.contains('td-del')) changeTodo(tile, 'delete task', (m) => TodoList.remove(m, id));
-    else if (btn.classList.contains('td-color')) pickTodoColor(tile, id, btn);
+    else if (btn.classList.contains('td-color')) openTodoUrgencyPop(tile, id, btn);
     else if (btn.classList.contains('td-add')) { const n = changeTodo(tile, 'add task', (m) => TodoList.addAfter(m, null, '')); if (n) focusTodo(tile, n, 0); }
+  });
+  // Drag-and-drop task reordering via the left grip handle (⋮⋮)
+  root.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0 || IS_VIEW || tile.locked) return;
+    const grip = e.target instanceof Element ? e.target.closest('.td-grip') : null;
+    if (!grip) return;
+    const srcRow = grip.closest('.td-row');
+    const srcId = srcRow && srcRow.dataset.id;
+    if (!srcId) return;
+    e.preventDefault();
+    e.stopPropagation();
+    commitTodoText();
+    try { grip.setPointerCapture(e.pointerId); } catch {}
+    srcRow.classList.add('td-dragging');
+    let targetId = null;
+    let targetPos = 'before';
+    let lastDropRow = null;
+
+    const clearDrop = () => {
+      if (lastDropRow) { lastDropRow.classList.remove('td-drop-before', 'td-drop-after'); lastDropRow = null; }
+      targetId = null;
+    };
+
+    const onMove = (ev) => {
+      const rows = [...root.querySelectorAll('.td-row')];
+      let best = null;
+      let bestDist = Infinity;
+      for (const r of rows) {
+        if (r === srcRow) continue;
+        const rect = r.getBoundingClientRect();
+        const mid = rect.top + rect.height / 2;
+        const dist = Math.abs(ev.clientY - mid);
+        if (dist < bestDist) { bestDist = dist; best = { r, rect, mid }; }
+      }
+      clearDrop();
+      if (!best) return;
+      targetId = best.r.dataset.id;
+      targetPos = ev.clientY < best.mid ? 'before' : 'after';
+      best.r.classList.add(targetPos === 'before' ? 'td-drop-before' : 'td-drop-after');
+      lastDropRow = best.r;
+    };
+
+    let ended = false;
+    const finish = (commit) => {
+      if (ended) return;
+      ended = true;
+      activeInteractions.delete(cancel);
+      window.removeEventListener('pointermove', onMove, true);
+      window.removeEventListener('pointerup', onUp, true);
+      window.removeEventListener('pointercancel', cancel, true);
+      srcRow.classList.remove('td-dragging');
+      const dst = targetId, pos = targetPos;
+      clearDrop();
+      if (commit && dst && dst !== srcId) {
+        changeTodo(tile, 'reorder task', (m) => TodoList.moveTo(m, srcId, dst, pos));
+      }
+    };
+    const onUp = () => finish(true);
+    const cancel = () => finish(false);
+    window.addEventListener('pointermove', onMove, true);
+    window.addEventListener('pointerup', onUp, true);
+    window.addEventListener('pointercancel', cancel, true);
+    activeInteractions.add(cancel);
   });
   // typing: the model follows each key (the height too); the undo step is made when the typing ends
   root.addEventListener('input', (e) => {
@@ -6531,7 +6640,7 @@ function wireTodo(tile, root) {
     if (!el || !tile.todo) return;
     const id = el.dataset.id;
     if (!todoEdit || todoEdit.tile !== tile || todoEdit.id !== id) { commitTodoText(); todoEdit = { tile, id, before: TodoList.clone(tile.todo) }; }
-    if (id === 'title') tile.todo.title = el.textContent.slice(0, 300);
+    if (id === 'title') { tile.todo.title = el.textContent.slice(0, 300); if (tile.todo.dueDate) scheduleRefreshCalendars(); }
     else TodoList.setText(tile.todo, id, el.textContent);
     tile.text = TodoList.summary(tile.todo);
     if (isBoard()) renderTextTile(tile);
@@ -6622,6 +6731,230 @@ function pickTodoColor(tile, id, anchor) {
     else changeTodo(tile, 'list colour', (m) => { m.color = TodoList.okColor(c); return true; });
   });
 }
+
+let todoDuePop = null;
+function closeTodoDuePop() {
+  if (todoDuePop) { todoDuePop.remove(); todoDuePop = null; }
+}
+function openTodoDuePop(tile, anchor) {
+  closeTodoDuePop();
+  closeTodoUrgencyPop();
+  if (!tile || !tile.todo || IS_VIEW || tile.locked) return;
+  const pop = document.createElement('div');
+  pop.className = 'td-due-pop';
+
+  const title = document.createElement('div');
+  title.className = 'td-urg-pop-title';
+  title.textContent = 'Desired goal end date';
+  pop.appendChild(title);
+
+  const applyDate = (iso) => {
+    closeTodoDuePop();
+    const ok = changeTodo(tile, iso ? 'goal end date' : 'clear goal end date', (m) => TodoList.setDueDate(m, iso));
+    if (!ok) return;
+    if (!iso) { setStatus('Goal end date cleared', 2200); return; }
+    const p = TodoList.parseDate(iso);
+    const matchingCal = p && tiles.find((t) => t.calendar && t.board && t.calendar.year === p.year && t.calendar.month === p.month);
+    const pretty = (TodoList.formatDue(iso) || {}).short || iso;
+    setStatus(matchingCal
+      ? `Goal deadline set to ${pretty} — shown on ${Calendar.title(matchingCal.calendar)}`
+      : `Goal deadline set to ${pretty} (will appear automatically if you add that month's calendar)`, 4000);
+  };
+
+  const inp = document.createElement('input');
+  inp.type = 'date';
+  inp.value = tile.todo.dueDate || '';
+  inp.addEventListener('change', () => applyDate(inp.value));
+  pop.appendChild(inp);
+
+  const fmtIso = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  const now = new Date();
+  const plusDays = (n) => { const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() + n); return fmtIso(d); };
+  const endOfMonth = () => fmtIso(new Date(now.getFullYear(), now.getMonth() + 1, 0));
+
+  const presets = document.createElement('div');
+  presets.className = 'td-due-presets';
+  for (const [label, val] of [['Today', plusDays(0)], ['Tomorrow', plusDays(1)], ['+1 week', plusDays(7)], ['End of month', endOfMonth()]]) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.textContent = label;
+    b.addEventListener('click', (e) => { e.stopPropagation(); applyDate(val); });
+    presets.appendChild(b);
+  }
+  pop.appendChild(presets);
+
+  if (tile.todo.dueDate) {
+    const clr = document.createElement('button');
+    clr.type = 'button';
+    clr.className = 'td-due-clear';
+    clr.textContent = 'Clear end date';
+    clr.addEventListener('click', (e) => { e.stopPropagation(); applyDate(''); });
+    pop.appendChild(clr);
+  }
+
+  document.body.appendChild(pop);
+  todoDuePop = pop;
+  const r = anchor && anchor.getBoundingClientRect ? anchor.getBoundingClientRect() : { left: 100, bottom: 100, top: 100 };
+  const pw = pop.offsetWidth || 230, ph = pop.offsetHeight || 190;
+  let left = Math.max(12, Math.min(r.left, window.innerWidth - pw - 12));
+  let top = r.bottom + 6;
+  if (top + ph > window.innerHeight - 12) top = Math.max(12, r.top - ph - 6);
+  pop.style.left = `${Math.round(left)}px`;
+  pop.style.top = `${Math.round(top)}px`;
+  inp.focus();
+
+  const onOutside = (ev) => {
+    if (!todoDuePop) return;
+    if (ev.target instanceof Element && ev.target.closest('.td-due-pop')) return;
+    closeTodoDuePop();
+    cleanup();
+  };
+  const onKey = (ev) => {
+    if (ev.key === 'Escape') { closeTodoDuePop(); cleanup(); }
+  };
+  const cleanup = () => {
+    document.removeEventListener('pointerdown', onOutside, true);
+    document.removeEventListener('keydown', onKey, true);
+  };
+  setTimeout(() => {
+    document.addEventListener('pointerdown', onOutside, true);
+    document.addEventListener('keydown', onKey, true);
+  }, 0);
+}
+
+let todoUrgPop = null;
+function closeTodoUrgencyPop() {
+  if (todoUrgPop) { todoUrgPop.remove(); todoUrgPop = null; }
+}
+const TODO_URGENCY_HINTS = {
+  critical: 'Deep red · Worst',
+  high: 'Red · Important',
+  elevated: 'Orange · Soon',
+  medium: 'Yellow · Middle',
+  relaxed: 'Green · Free time',
+  chill: 'Teal · Extra free',
+};
+function openTodoUrgencyPop(tile, id, anchor) {
+  closeTodoUrgencyPop();
+  if (!tile || !tile.todo || IS_VIEW || tile.locked) return;
+  const curItem = id ? (TodoList.find(tile.todo.items, id) || {}).item : null;
+  const curColor = TodoList.okColor(id ? (curItem && curItem.color) : tile.todo.color);
+  const pop = document.createElement('div');
+  pop.className = 'td-urg-pop';
+  const title = document.createElement('div');
+  title.className = 'td-urg-pop-title';
+  title.textContent = id ? 'Task urgency' : 'Block urgency';
+  pop.appendChild(title);
+
+  const applyColor = (hex) => {
+    closeTodoUrgencyPop();
+    if (id) changeTodo(tile, 'task urgency', (m) => TodoList.setColor(m, id, hex));
+    else changeTodo(tile, 'list urgency', (m) => { m.color = TodoList.okColor(hex); return true; });
+  };
+
+  for (const u of TodoList.URGENCY) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'td-urg-opt' + (curColor === u.color ? ' on' : '');
+    const sw = document.createElement('span');
+    sw.className = 'td-urg-sw';
+    sw.style.background = u.color;
+    const lbl = document.createElement('span');
+    lbl.textContent = u.label;
+    const sub = document.createElement('span');
+    sub.className = 'td-urg-sub';
+    sub.textContent = TODO_URGENCY_HINTS[u.key] || '';
+    b.append(sw, lbl, sub);
+    b.addEventListener('click', (e) => { e.stopPropagation(); applyColor(u.color); });
+    pop.appendChild(b);
+  }
+
+  const sep = document.createElement('div');
+  sep.className = 'td-urg-sep';
+  pop.appendChild(sep);
+
+  const customBtn = document.createElement('button');
+  customBtn.type = 'button';
+  customBtn.className = 'td-urg-opt';
+  customBtn.textContent = 'Custom color…';
+  customBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    closeTodoUrgencyPop();
+    pickTodoColor(tile, id, anchor);
+  });
+  pop.appendChild(customBtn);
+
+  if (curColor) {
+    const clearBtn = document.createElement('button');
+    clearBtn.type = 'button';
+    clearBtn.className = 'td-urg-opt';
+    clearBtn.textContent = 'Clear color (neutral)';
+    clearBtn.addEventListener('click', (e) => { e.stopPropagation(); applyColor(''); });
+    pop.appendChild(clearBtn);
+  }
+
+  document.body.appendChild(pop);
+  todoUrgPop = pop;
+  const r = anchor && anchor.getBoundingClientRect ? anchor.getBoundingClientRect() : { left: 100, bottom: 100, right: 100, top: 100 };
+  const pw = pop.offsetWidth || 210, ph = pop.offsetHeight || 260;
+  let left = Math.min(r.left, window.innerWidth - pw - 12);
+  left = Math.max(12, left);
+  let top = r.bottom + 6;
+  if (top + ph > window.innerHeight - 12) top = Math.max(12, r.top - ph - 6);
+  pop.style.left = `${Math.round(left)}px`;
+  pop.style.top = `${Math.round(top)}px`;
+
+  const onOutside = (ev) => {
+    if (!todoUrgPop) return;
+    if (ev.target instanceof Element && ev.target.closest('.td-urg-pop')) return;
+    closeTodoUrgencyPop();
+    cleanup();
+  };
+  const onKey = (ev) => {
+    if (ev.key === 'Escape') { closeTodoUrgencyPop(); cleanup(); }
+  };
+  const cleanup = () => {
+    document.removeEventListener('pointerdown', onOutside, true);
+    document.removeEventListener('keydown', onKey, true);
+  };
+  setTimeout(() => {
+    document.addEventListener('pointerdown', onOutside, true);
+    document.addEventListener('keydown', onKey, true);
+  }, 0);
+}
+
+// Line up multiple to-do blocks in urgency order (Deep Red -> Red -> Orange -> Yellow -> Green -> Teal)
+function arrangeTodoBlocksByUrgency(anchorTile) {
+  if (!isBoard() || IS_VIEW) return;
+  const selTodos = [...selection].filter((t) => t.todo && t.board && !t.locked && tiles.includes(t));
+  const targets = selTodos.length >= 2
+    ? selTodos
+    : tiles.filter((t) => t.todo && t.board && !t.locked);
+  if (targets.length < 2) {
+    setStatus('Add at least 2 to-do lists to organize them by urgency', 3000);
+    return;
+  }
+  const bb = boardBounds(targets);
+  const gap = Math.max(20, Math.round(Math.min(...targets.map((t) => t.board.w)) * 0.08));
+  const ordered = targets.slice().sort((a, b) => {
+    const ra = TodoList.urgencyRank(a.todo && a.todo.color);
+    const rb = TodoList.urgencyRank(b.todo && b.todo.color);
+    if (ra !== rb) return ra - rb;
+    return a.board.x - b.board.x || a.board.y - b.board.y;
+  });
+  const undoEntry = recordMove(ordered);
+  let x = bb.minX;
+  const y = bb.minY;
+  for (const t of ordered) {
+    t.board.x = Math.round(x);
+    t.board.y = Math.round(y);
+    layoutTile(t);
+    x += t.board.w + gap;
+  }
+  finishRects(undoEntry);
+  setStatus(`Ordered ${ordered.length} to-do lists by urgency (Deep Red → Teal)`, 3500);
+}
+
 function todoMenuItems(tile, e) {
   const t = e.target instanceof Element ? e.target : null;
   const rowEl = t && t.closest('.td-row');
@@ -6638,15 +6971,21 @@ function todoMenuItems(tile, e) {
       ['Take it out a level (Shift+Tab)', () => changeTodo(tile, 'outdent', (m) => TodoList.outdent(m, id)), !can || !f.parent],
       ['Move up (Alt+↑)', () => changeTodo(tile, 'move task', (m) => TodoList.move(m, id, -1)), !can || f.index === 0],
       ['Move down (Alt+↓)', () => changeTodo(tile, 'move task', (m) => TodoList.move(m, id, 1)), !can || f.index >= f.list.length - 1],
-      ['Colour…', () => pickTodoColor(tile, id, rowEl.querySelector('.td-color') || rowEl), !can],
-      ...(it.color ? [['No colour', () => changeTodo(tile, 'task colour', (m) => TodoList.setColor(m, id, '')), !can]] : []),
+      ['Task urgency / colour…', () => openTodoUrgencyPop(tile, id, rowEl.querySelector('.td-color') || rowEl), !can],
+      ...(it.color ? [['Clear task colour', () => changeTodo(tile, 'task colour', (m) => TodoList.setColor(m, id, '')), !can]] : []),
       [it.kids.length ? 'Delete it and its sub-tasks' : 'Delete task', () => changeTodo(tile, 'delete task', (m) => TodoList.remove(m, id)), !can],
     );
   }
   const hasKids = TodoList.visible(tile.todo.items).some((v) => v.item.kids.length);
+  const selTodosCount = [...selection].filter((x) => x.todo && x.board && !x.locked).length;
+  const allTodosCount = tiles.filter((x) => x.todo && x.board && !x.locked).length;
   items.push(
+    [tile.todo.dueDate ? 'Change goal end date…' : 'Set goal end date…', () => openTodoDuePop(tile, tile.el.querySelector('.td-due-pill') || tile.el.querySelector('.td-title')), !can],
+    ...(tile.todo.dueDate ? [['Clear goal end date', () => changeTodo(tile, 'clear goal end date', (m) => TodoList.setDueDate(m, '')), !can]] : []),
+    ['Block urgency / colour…', () => openTodoUrgencyPop(tile, null, tile.el.querySelector('.td-urg-pill') || tile.el.querySelector('.td-title')), !can],
+    ['Sort tasks by urgency', () => { const c = changeTodo(tile, 'sort by urgency', (m) => TodoList.sortByUrgency(m)); setStatus(c ? 'Tasks sorted by urgency (Deep Red → Teal)' : 'Tasks are already in urgency order', 2500); }, !can || tile.todo.items.length < 2],
+    [selTodosCount >= 2 ? `Order ${selTodosCount} selected to-do lists by urgency` : 'Order all to-do lists by urgency', () => arrangeTodoBlocksByUrgency(tile), IS_VIEW || allTodosCount < 2],
     ['Rename the goal', () => focusTodo(tile, 'title', 'end'), !can],
-    ['Colour of the list…', () => pickTodoColor(tile, null, tile.el.querySelector('.td-title')), !can],
     ['Fold all sub-tasks away', () => changeTodo(tile, 'fold all', (m) => TodoList.setAllOpen(m, false)), !can || !hasKids],
     ['Show all sub-tasks', () => changeTodo(tile, 'unfold all', (m) => TodoList.setAllOpen(m, true)), !can || !hasKids],
     ['Clear the done tasks', () => { const n = changeTodo(tile, 'clear done', (m) => TodoList.clearDone(m)); setStatus(n ? `Cleared ${n} done task${n === 1 ? '' : 's'} – Ctrl+Z puts them back` : 'Nothing done yet', 3000); }, !can],
@@ -6667,7 +7006,7 @@ document.getElementById('add-todo').addEventListener('click', () => addTodoBlock
 let rmState = { version: 2, lastSyncedAt: null, subscriptions: [], transactions: [], connected: false };
 
 function calendarBodyAt(target) {
-  if (!target || !target.closest || target.closest('button, input, select, textarea, .handle, .cal-head, .cal-sub-icon, .cal-sub-more')) return null;
+  if (!target || !target.closest || target.closest('button, input, select, textarea, .handle, .cal-head, .cal-sub-icon, .cal-sub-more, .cal-goal-chip')) return null;
   const el = target.closest('.tile.is-calendar');
   const t = el && tiles.find((x) => x.el === el);
   return t && t.board && !t.editing ? t : null;
@@ -6841,6 +7180,19 @@ function renderCalendar(tile) {
     ? RocketMoney.occurrencesForMonth(rmState.subscriptions, cal.year, cal.month)
     : null;
 
+  // Collect all board To-Do goals whose desired end date falls in this calendar's month
+  const goalsByDay = {};
+  for (const t of tiles) {
+    if (!t || !t.todo || !t.board || !t.todo.dueDate) continue;
+    const p = TodoList.parseDate(t.todo.dueDate);
+    if (!p || p.year !== cal.year || p.month !== cal.month) continue;
+    if (!goalsByDay[p.day]) goalsByDay[p.day] = [];
+    goalsByDay[p.day].push(t);
+  }
+  for (const d of Object.keys(goalsByDay)) {
+    goalsByDay[d].sort((a, b) => TodoList.urgencyRank(a.todo.color) - TodoList.urgencyRank(b.todo.color));
+  }
+
   const gridEl = document.createElement('div');
   gridEl.className = 'cal-grid';
   gridEl.style.gridTemplateRows = `repeat(${grid.weeks}, 1fr)`;
@@ -6907,6 +7259,52 @@ function renderCalendar(tile) {
           subsWrap.appendChild(more);
         }
         ce.appendChild(subsWrap);
+      }
+
+      const dayGoals = goalsByDay[cell.day];
+      if (dayGoals && dayGoals.length) {
+        const goalsWrap = document.createElement('div');
+        goalsWrap.className = 'cal-goals';
+        for (const gt of dayGoals) {
+          const gm = gt.todo;
+          const gp = TodoList.progress(gm.items);
+          const isDone = gp.total > 0 && gp.done === gp.total;
+          const chip = document.createElement('button');
+          chip.type = 'button';
+          chip.className = 'cal-goal-chip' + (isDone ? ' is-done' : '');
+          chip.style.setProperty('--g-col', gm.color || TODO_DEFAULT_COLOR);
+          const urg = TodoList.urgencyOf(gm.color);
+          const gTitle = gm.title || TodoList.DEFAULT_TITLE;
+          const progTxt = gp.total ? (isDone ? '✓' : `${gp.done}/${gp.total}`) : '';
+          chip.title = `Goal deadline: ${gTitle}${urg ? ' · ' + urg.label : ''}${gp.total ? ` · ${gp.done}/${gp.total} done` : ''} · Click to jump to list`;
+
+          const flag = document.createElement('span');
+          flag.className = 'cal-goal-flag';
+          flag.innerHTML = isDone
+            ? '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6.3 12.2 2.4 8.3l1.4-1.4 2.5 2.5 5.9-5.9 1.4 1.4z"/></svg>'
+            : '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 2h1.6v12H3V2zm2.2 0h7.6l-1.8 3.2 1.8 3.2H5.2V2z"/></svg>';
+          const nm = document.createElement('span');
+          nm.className = 'cal-goal-name';
+          nm.textContent = gTitle;
+          chip.append(flag, nm);
+          if (progTxt) {
+            const pr = document.createElement('span');
+            pr.className = 'cal-goal-prog';
+            pr.textContent = progTxt;
+            chip.appendChild(pr);
+          }
+          chip.addEventListener('pointerdown', (e) => e.stopPropagation());
+          chip.addEventListener('dblclick', (e) => e.stopPropagation());
+          chip.addEventListener('click', (e) => {
+            e.stopPropagation();
+            if (!tiles.includes(gt)) return;
+            selectOnly(gt);
+            focusTile(gt);
+            setStatus(`Goal deadline: ${gTitle}`, 2500);
+          });
+          goalsWrap.appendChild(chip);
+        }
+        ce.appendChild(goalsWrap);
       }
     }
     gridEl.appendChild(ce);
@@ -7583,6 +7981,16 @@ function rmFormatSyncedTime(iso) {
     if (!Number.isFinite(d.getTime())) return '';
     return d.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
   } catch { return ''; }
+}
+
+let calRefreshQueued = false;
+function scheduleRefreshCalendars() {
+  if (calRefreshQueued) return;
+  calRefreshQueued = true;
+  requestAnimationFrame(() => {
+    calRefreshQueued = false;
+    refreshAllCalendars();
+  });
 }
 
 function refreshAllCalendars() {
@@ -10115,6 +10523,7 @@ async function applySession(data, veil) {
   clearSelection(); // createGroup made the last group active; start with nothing selected
   if (isBoard()) placeOnBoard(tiles.filter((t) => !t.board));
   layoutTiles();
+  scheduleRefreshCalendars(); // ensure calendar goal-deadline widgets pick up all loaded to-do lists
   // older session files have no zoom / view saved: fit once the videos are in
   if (L.rowHeight === null || (isBoard() && !board.initialized)) scheduleFit();
   undoStack.clear(); // a freshly opened session starts with no history
