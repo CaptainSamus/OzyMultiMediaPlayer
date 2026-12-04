@@ -92,4 +92,13 @@ contextBridge.exposeInMainWorld('api', {
   cancelDownload: (type, id) => ipcRenderer.send('cancel-download', type, id),
   downloadedFile: (type, id) => ipcRenderer.invoke('downloaded-file', type, id),
   onDownloadProgress: (cb) => ipcRenderer.on('download-progress', (_e, pageUrl, frac) => cb(pageUrl, frac)),
+  // Rocket Money calendar subscriptions sync + local manual tweaks
+  rmGetData: () => ipcRenderer.invoke('rm-get-data'),
+  rmOpenSync: (opts) => ipcRenderer.invoke('rm-open-sync', opts),
+  rmQuickRefresh: () => ipcRenderer.invoke('rm-quick-refresh'),
+  rmSaveSubscriptions: (subs) => ipcRenderer.invoke('rm-save-subscriptions', subs),
+  rmDisconnect: (opts) => ipcRenderer.invoke('rm-disconnect', opts),
+  rmPickIcon: () => ipcRenderer.invoke('rm-pick-icon'),
+  rmFetchIcon: (url) => ipcRenderer.invoke('rm-fetch-icon', url),
+  onRmUpdate: (cb) => ipcRenderer.on('rm-update', (_e, data) => cb(data)),
 });

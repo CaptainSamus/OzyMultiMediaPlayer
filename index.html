@@ -332,7 +332,7 @@
   <div id="sync-editor" hidden>
     <div class="sed-top">
       <b class="sed-title">Sync editor</b>
-      <span class="sed-hint">Click a video to steer it · <kbd>←</kbd> <kbd>→</kbd> one frame · <kbd>Shift</kbd> ten · <kbd>Space</kbd> play it · <kbd>Tab</kbd> the other one · <kbd>G</kbd> to its sync · drag or scroll the strip under it</span>
+      <span class="sed-hint">Click a video to steer it · <kbd>←</kbd> <kbd>→</kbd> one frame · <kbd>Shift</kbd> ten · <kbd>Space</kbd> play both · <kbd>Shift+Space</kbd> play one · <kbd>Tab</kbd> the other one · <kbd>G</kbd> to its sync · drag or scroll the strip under it</span>
       <button class="sed-done">Done (Esc)</button>
     </div>
     <div class="sed-stage"></div>
@@ -543,6 +543,132 @@
     </div>
   </div>
 
+  <!-- Custom calendar colors dialog -->
+  <div id="cal-color-dialog" class="modal" hidden>
+    <div class="modal-box cal-color-box" role="dialog" aria-label="Custom calendar colors">
+      <div class="modal-title">Custom calendar colors</div>
+      <div class="cal-color-presets" id="cal-color-presets"></div>
+      <div class="cal-color-preview" id="cal-color-preview">
+        <div class="cal-cp-head">December 2026</div>
+        <div class="cal-cp-dow"><span>S</span><span>M</span><span>T</span><span>W</span><span>T</span><span>F</span><span>S</span></div>
+        <div class="cal-cp-row">
+          <div class="cal-cp-cell is-wknd"><span>1</span></div>
+          <div class="cal-cp-cell is-today"><span>2</span></div>
+          <div class="cal-cp-cell"><span>3</span></div>
+          <div class="cal-cp-cell"><span>4</span></div>
+        </div>
+      </div>
+      <div class="cal-color-grid">
+        <label class="cal-color-field"><span>Background</span><input id="cc-bg" type="color" value="#ffffff"></label>
+        <label class="cal-color-field"><span>Header</span><input id="cc-head" type="color" value="#e8eef7"></label>
+        <label class="cal-color-field"><span>Text</span><input id="cc-text" type="color" value="#161b22"></label>
+        <label class="cal-color-field"><span>Grid lines</span><input id="cc-border" type="color" value="#64748b"></label>
+        <label class="cal-color-field"><span>Accent / Today</span><input id="cc-accent" type="color" value="#2563eb"></label>
+      </div>
+      <label class="rm-check cal-color-all" id="cc-all-wrap" hidden><input id="cc-all" type="checkbox" checked> Apply to all selected calendars</label>
+      <div class="modal-buttons">
+        <button id="cc-reset" type="button">Reset to Auto</button>
+        <span class="grow"></span>
+        <button id="cc-cancel" type="button">Cancel</button>
+        <button id="cc-apply" type="button" class="primary">Apply</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Rocket Money calendar subscriptions manager & day popover -->
+  <div id="rm-day-popover" class="rm-popover" hidden>
+    <div class="rm-pop-head">
+      <div class="rm-pop-title" id="rm-pop-title"></div>
+      <div class="rm-pop-total" id="rm-pop-total"></div>
+      <button id="rm-pop-close" type="button" class="rm-pop-x" title="Close">✕</button>
+    </div>
+    <div class="rm-pop-list" id="rm-pop-list"></div>
+    <div class="rm-pop-foot">
+      <button id="rm-pop-add" type="button">+ Add on this day</button>
+      <button id="rm-pop-manage" type="button">Manage all…</button>
+    </div>
+  </div>
+
+  <div id="rm-dialog" class="modal" hidden>
+    <div class="modal-box rm-dialog-box" role="dialog" aria-label="Rocket Money subscriptions">
+      <div class="modal-title">Rocket Money &amp; Subscriptions</div>
+      <div class="rm-sync-bar">
+        <div class="rm-sync-info">
+          <span class="rm-status-dot" id="rm-status-dot"></span>
+          <div>
+            <div class="rm-status-main" id="rm-status-main">Not connected</div>
+            <div class="rm-status-sub" id="rm-status-sub">Sign in to Rocket Money to auto-populate subscription icons on your calendars.</div>
+          </div>
+        </div>
+        <div class="rm-sync-actions">
+          <button id="rm-sync-btn" type="button" class="primary">Sync Rocket Money…</button>
+          <button id="rm-refresh-btn" type="button" hidden>Refresh</button>
+          <button id="rm-disconnect-btn" type="button" hidden>Disconnect</button>
+        </div>
+      </div>
+
+      <div class="rm-tabs">
+        <button id="rm-tab-subs" type="button" class="rm-tab on">On Calendar (<span id="rm-count">0</span>)</button>
+        <button id="rm-tab-txs" type="button" class="rm-tab">Rocket Money Charges (<span id="rm-tx-count">0</span>)</button>
+        <span class="grow"></span>
+        <button id="rm-new-btn" type="button">+ Add manual</button>
+      </div>
+
+      <div id="rm-panel-subs">
+        <div class="rm-list" id="rm-list"></div>
+      </div>
+
+      <div id="rm-panel-txs" hidden>
+        <div class="rm-tx-toolbar">
+          <input id="rm-tx-search" type="search" placeholder="Search charges (e.g. BlenderKit, 11/20)…" spellcheck="false">
+          <button id="rm-sync-tx-btn" type="button">Sync charges…</button>
+        </div>
+        <div class="rm-list" id="rm-tx-list"></div>
+      </div>
+
+      <form id="rm-form" class="rm-form" hidden>
+        <div class="rm-form-title" id="rm-form-title">Add subscription</div>
+        <div class="rm-form-grid">
+          <label class="modal-field">Name<input id="rm-f-name" type="text" placeholder="Netflix, BlenderKit, Rent…" required></label>
+          <label class="modal-field">Amount ($)<input id="rm-f-amount" type="number" step="0.01" min="0" placeholder="15.99"></label>
+          <label class="modal-field">Recurring / One-time
+            <select id="rm-f-cadence">
+              <option value="monthly">Recurring — Monthly</option>
+              <option value="weekly">Recurring — Weekly</option>
+              <option value="biweekly">Recurring — Every 2 weeks</option>
+              <option value="quarterly">Recurring — Quarterly</option>
+              <option value="yearly">Recurring — Yearly</option>
+              <option value="once">One-time (not recurring)</option>
+            </select>
+          </label>
+          <label class="modal-field">Charge date<input id="rm-f-date" type="date"></label>
+        </div>
+        <div class="rm-trial-row">
+          <label class="rm-check"><input id="rm-f-trial" type="checkbox"> Mark as trial / track end date</label>
+          <label class="rm-end-field" id="rm-f-end-wrap" hidden>Ends on <input id="rm-f-end-date" type="date"></label>
+        </div>
+        <div class="rm-icon-row">
+          <div class="rm-icon-preview" id="rm-f-preview"></div>
+          <input id="rm-f-icon-url" type="text" placeholder="Website or icon URL (e.g. netflix.com)" spellcheck="false">
+          <button id="rm-f-fetch-icon" type="button">Fetch icon</button>
+          <button id="rm-f-pick-icon" type="button">Browse…</button>
+          <button id="rm-f-clear-icon" type="button" title="Use initials badge">Clear</button>
+        </div>
+        <div class="rm-form-actions">
+          <button id="rm-f-reset" type="button" hidden>Reset to Rocket Money</button>
+          <span class="grow"></span>
+          <button id="rm-f-cancel" type="button">Cancel</button>
+          <button id="rm-f-save" type="submit" class="primary">Save</button>
+        </div>
+      </form>
+
+      <div class="modal-buttons">
+        <span class="grow"></span>
+        <button id="rm-close" type="button">Done</button>
+      </div>
+    </div>
+  </div>
+
   <template id="tpl-text">
     <div class="tile text-tile">
       <div class="text-bubble"><div class="text-body"></div></div>
@@ -612,6 +738,7 @@
   <script src="lib/linktable.js"></script>
   <script src="lib/todolist.js"></script>
   <script src="lib/calendar.js"></script>
+  <script src="lib/rocketmoney.js"></script>
   <script src="lib/clipboard.js"></script>
   <script src="lib/hoverplay.js"></script>
   <script src="lib/scrub.js"></script>

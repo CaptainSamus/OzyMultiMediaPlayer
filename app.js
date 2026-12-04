@@ -1828,7 +1828,8 @@ function sedKey(e) {
   if (e.key === 'ArrowLeft' || e.key === ',') { e.preventDefault(); sedStep(t, e.shiftKey ? -10 : -1); return; }
   if (e.key === 'ArrowRight' || e.key === '.') { e.preventDefault(); sedStep(t, e.shiftKey ? 10 : 1); return; }
   if (e.key === 'Tab' || e.key === 'ArrowUp' || e.key === 'ArrowDown') { e.preventDefault(); sedActivate(1 - sed.active); return; }
-  if (e.code === 'Space') { e.preventDefault(); if (e.shiftKey) sedPlayBoth(); else sedPlay(t); return; }
+  // if (e.code === 'Space') { e.preventDefault(); if (e.shiftKey) sedPlayBoth(); else sedPlay(t); return; }
+  if (e.code === 'Space') { e.preventDefault(); if (e.shiftKey) sedPlay(t); else sedPlayBoth(); return; }
   if (key === 'k') { e.preventDefault(); t.pb.pause(); return; }
   if (key === 'l') { e.preventDefault(); t.pb.play(); return; }
   if (key === 'j') { e.preventDefault(); t.pb.pause(); sedSeek(t, t.pb.time - 1); return; }
@@ -2522,25 +2523,63 @@ function stopObstacles(moving) { return tiles.filter((t) => blocksMoves(t) && !t
 
 function resolveOverlaps(fixed) {
   const list = tiles.filter((t) => t.board && t.type !== 'line' && !t.locked && !t.frame && !t.calendar); // (lines cross things on purpose; locked tiles never move; frames & calendars hold things)
+  // If none of the tiles being moved/resized participate in overlap pushing (e.g. a calendar,
+  // frame, or line), never run the solver across unrelated existing tiles on the board.
+  const activeFixed = list.filter((t) => fixed.has(t));
+  if (!activeFixed.length) return;
+
+  // Reset only previously-pushed neighbours back to startPos so pulling back lets them return,
+  // and track which tiles changed so we never touch or re-layout unrelated tiles on big boards.
+  const prevPos = new Map();
   for (const t of list) {
     if (fixed.has(t)) continue;
     const s = startPos.get(t);
-    if (s) { t.board.x = s.x; t.board.y = s.y; }
+    if (s && (t.board.x !== s.x || t.board.y !== s.y)) {
+      prevPos.set(t, { x: t.board.x, y: t.board.y });
+      t.board.x = s.x;
+      t.board.y = s.y;
+    }
   }
+
+  // If one tile already completely enclosed the other before this drag/resize started (e.g. a
+  // sticky note sitting on top of a big Miro card/shape), moving/resizing it must not launch
+  // the enclosing background box across the board.
+  const enclosedAtStart = (a, b) => {
+    const sa = startPos.get(a), sb = startPos.get(b);
+    if (!sa || !sb) return false;
+    const aInB = sa.x >= sb.x && sa.y >= sb.y && sa.x + sa.w <= sb.x + sb.w && sa.y + sa.h <= sb.y + sb.h;
+    const bInA = sb.x >= sa.x && sb.y >= sa.y && sb.x + sb.w <= sa.x + sa.w && sb.y + sb.h <= sa.y + sa.h;
+    return aInB || bInA;
+  };
+
   const m = LINK_GAP;
   // Which way to push: decided by where the two tiles sit relative to each
   // other (side-by-side -> sideways, stacked -> up/down), using the fixed
   // tile's live rect and everyone else's start rect so the answer doesn't
   // flip around mid-drag.
   const ref = (t) => (fixed.has(t) ? t.board : (startPos.get(t) || t.board));
+  const idxOf = new Map(list.map((t, i) => [t, i]));
+
+  // Only resolve overlaps involving tiles that are being moved/resized OR pushed in a domino
+  // chain by them. Pre-existing overlaps elsewhere on the board are never touched.
+  const touched = new Set(activeFixed);
+  const touchedList = [...activeFixed];
   for (let pass = 0; pass < 120; pass++) {
     let moved = false;
-    for (let i = 0; i < list.length; i++) {
-      for (let j = i + 1; j < list.length; j++) {
-        const a = list[i], b = list[j];
-        const fa = fixed.has(a), fb = fixed.has(b);
+    for (let ti = 0; ti < touchedList.length; ti++) {
+      const a = touchedList[ti];
+      const fa = fixed.has(a);
+      const ia = idxOf.get(a);
+      const A = a.board;
+      for (let j = 0; j < list.length; j++) {
+        const b = list[j];
+        if (a === b) continue;
+        const fb = fixed.has(b);
         if (fa && fb) continue;
-        const A = a.board, B = b.board;
+        const tb = touched.has(b);
+        if (tb && !fa && !fb && ia > j) continue;
+        if (enclosedAtStart(a, b)) continue;
+        const B = b.board;
         const ox = Math.min(A.x + A.w - B.x, B.x + B.w - A.x) + m;
         const oy = Math.min(A.y + A.h - B.y, B.y + B.h - A.y) + m;
         if (ox <= 0.01 || oy <= 0.01) continue;
@@ -2552,13 +2591,18 @@ function resolveOverlaps(fixed) {
         else dy = (ny >= 0 ? 1 : -1) * oy;
         if (fa) { B.x += dx; B.y += dy; }
         else if (fb) { A.x -= dx; A.y -= dy; }
+        else if (!tb) { B.x += dx; B.y += dy; }
         else { A.x -= dx / 2; A.y -= dy / 2; B.x += dx / 2; B.y += dy / 2; }
+        if (!tb) { touched.add(b); touchedList.push(b); }
         moved = true;
       }
     }
     if (!moved) break;
   }
-  for (const t of list) if (!fixed.has(t)) layoutTile(t);
+  for (const t of touchedList) if (!fixed.has(t)) layoutTile(t);
+  for (const [t, prev] of prevPos) {
+    if (!touched.has(t) && (t.board.x !== prev.x || t.board.y !== prev.y)) layoutTile(t);
+  }
 }
 
 // ---------- board: edge snapping while moving ----------
@@ -2801,13 +2845,18 @@ function startResize(tile, corner, e) {
   // members of a non-sticky group come too. Text members scale their box and re-wrap; a text
   // tile's own handle only ever sets its width. Rule in lib/select.js.
   if (tile.locked) return; // (its handles are hidden too)
-  const groupScale = onBoard && !tile.freeAspect ? Select.dragSet(tile, [...selection], modKey(e), Select.RESIZE).filter((t) => !t.locked) : null;
+  // const groupScale = onBoard && !tile.freeAspect ? Select.dragSet(tile, [...selection], modKey(e), Select.RESIZE).filter((t) => !t.locked) : null;
+  const groupScale = onBoard && (!tile.freeAspect || tile.calendar) ? Select.dragSet(tile, [...selection], modKey(e), Select.RESIZE).filter((t) => !t.locked) : null;
   const members = groupScale && groupScale.length > 1 ? groupScale : null;
   const groupBB = members ? boardBounds(members) : null;
   const memberStart = members ? new Map(members.map((m) => [m, { ...m.board }])) : null;
   // the corner of the group's box that stays put: the one opposite the handle
   const groupOrigin = members ? { x: corner.includes('l') ? groupBB.minX + groupBB.w : groupBB.minX, y: corner.includes('t') ? groupBB.minY + groupBB.h : groupBB.minY } : undefined;
   const start = onBoard ? { ...tile.board } : { w: tile.el.offsetWidth, h: tile.el.offsetHeight };
+  const tileAspect = tile.aspect > 0 ? tile.aspect : (start.h > 0 ? start.w / start.h : 1);
+  const maxResizeH = members && members.some((m) => m.calendar)
+    ? Math.max(BOARD_MAX_H, ...members.map((m) => (memberStart.get(m).h || 0) * 12), 200000)
+    : Math.max(BOARD_MAX_H, start.h * 4);
   // DISABLED (Mark, 2026-11-10): resizing no longer raises the tile; it keeps its layer
   // if (onBoard) { bringToFront(tile); rememberStart(); }
   if (onBoard) rememberStart();
@@ -2816,7 +2865,7 @@ function startResize(tile, corner, e) {
   const fixed = new Set(members || [tile]);
   // Push neighbours off (the standard): growing into something stops where it touches (2026-11-19)
   const fixedList = [...fixed], blockIdx = fixedList.map((t, i) => (blocksMoves(t) ? i : -1)).filter((i) => i >= 0);
-  const stopObst = onBoard && !tile.frame && !tile.calendar ? stopObstacles(fixed) : [];
+  const stopObst = onBoard && !tile.frame && blockIdx.length > 0 ? stopObstacles(fixed) : [];
   const stopBefore = onBoard ? blockIdx.map((i) => ({ ...fixedList[i].board })) : [];
   const stops = (ev) => onBoard && !board.linked && !ev.altKey && stopObst.length > 0 && blockIdx.length > 0;
   const nowRects = () => blockIdx.map((i) => fixedList[i].board);
@@ -2835,8 +2884,9 @@ function startResize(tile, corner, e) {
     const dx = (ev.clientX - startX) * sx / scale;
     const dy = (ev.clientY - startY) * sy / scale;
     // A text tile has no aspect: the corner sets its width only, anchored on the opposite edge,
-    // and the height comes back from the wrapped text.
-    if (tile.freeAspect) {
+    // and the height comes back from the wrapped text. (Multi-selected calendars fall through to
+    // the group scaling path below so 2+ calendars scale together like selected images.)
+    if (tile.freeAspect && !members) {
       if (!onBoard) return;
       const b = tile.board;
       if (isScalableBlock(tile) && !ev.shiftKey && corner.length === 2) {
@@ -2849,12 +2899,29 @@ function startResize(tile, corner, e) {
         return;
       }
       if (isScalableBlock(tile) && blockScaled) { tile.style = { ...startStyle }; rerenderBlock(tile); blockScaled = false; } // Shift pressed mid-drag: back to the text size it had
-      const w = Math.max(isScalableBlock(tile) ? Math.min(blockMinW(tile), start.w) : TEXT_MIN_W, start.w + dx); // (a bookmark block keeps its columns whole)
-      if (corner.includes('l')) b.x = start.x + (start.w - w);
-      b.y = start.y;
-      b.w = w;
-      // a fixed box (sticky note, shape, frame) takes its height from the drag too
-      if (tile.style && tile.style.box === 'fixed') { const h = Math.max(BOARD_MIN_H, start.h + dy); if (corner.includes('t')) b.y = start.y + (start.h - h); b.h = h; }
+      // Sticky notes / shapes lock aspect ratio by default when pulled from a corner (hold Alt to
+      // resize width & height freely); single calendars / frames resize freely by default (hold Shift to lock).
+      const isStickyOrShape = tile.type === 'text' && tile.style && tile.style.box === 'fixed' && !tile.frame && !tile.calendar && !isScalableBlock(tile);
+      const lockAspect = corner.length === 2 && start.w > 0 && start.h > 0 && (isStickyOrShape ? !ev.altKey : (tile.style && tile.style.box === 'fixed' && !isScalableBlock(tile) && ev.shiftKey));
+      if (lockAspect) {
+        const ratio = start.w / start.h;
+        const fromW = (start.w + dx) / ratio;
+        const fromH = start.h + dy;
+        const minH = Math.max(BOARD_MIN_H, TEXT_MIN_W / ratio);
+        const h = Math.max(minH, Math.abs(fromW - start.h) > Math.abs(fromH - start.h) ? fromW : fromH);
+        const w = h * ratio;
+        b.x = corner.includes('l') ? start.x + (start.w - w) : start.x;
+        b.y = corner.includes('t') ? start.y + (start.h - h) : start.y;
+        b.w = w;
+        b.h = h;
+      } else {
+        const w = Math.max(isScalableBlock(tile) ? Math.min(blockMinW(tile), start.w) : TEXT_MIN_W, start.w + dx); // (a bookmark block keeps its columns whole)
+        b.x = corner.includes('l') ? start.x + (start.w - w) : start.x;
+        b.y = start.y;
+        b.w = w;
+        // a fixed box (sticky note, shape, frame) takes its height from the drag too
+        if (tile.style && tile.style.box === 'fixed') { const h = Math.max(BOARD_MIN_H, start.h + dy); if (corner.includes('t')) b.y = start.y + (start.h - h); b.h = h; }
+      }
       layoutTile(tile);
       renderTextTile(tile);
       if (stops(ev)) {
@@ -2866,7 +2933,7 @@ function startResize(tile, corner, e) {
       return;
     }
     // follow whichever axis the user is pulling harder on
-    const fromW = (start.w + dx) / tile.aspect;
+    const fromW = (start.w + dx) / tileAspect;
     const fromH = start.h + dy;
     let h = Math.abs(fromW - start.h) > Math.abs(fromH - start.h) ? fromW : fromH;
     // a group scales about its box's far corner: measure the pull from there, so the handle
@@ -2877,7 +2944,7 @@ function startResize(tile, corner, e) {
       if (!ev.altKey) {
         // (lines first: a line within reach wins over any tile's edge; a line snaps by its stroke)
         const near = tiles.filter((t) => t.board && !fixed.has(t));
-        const opts = { start, corner, h, aspect: tile.aspect, th: SNAP_PX / board.zoom, gap: LINK_GAP, origin: groupOrigin };
+        const opts = { start, corner, h, aspect: tileAspect, th: SNAP_PX / board.zoom, gap: LINK_GAP, origin: groupOrigin };
         let s = Snap.resize({ ...opts, others: near.filter((t) => t.type === 'line').map(snapBoxOf).filter(Boolean) });
         if (s.guideX === null && s.guideY === null) s = Snap.resize({ ...opts, others: near.filter((t) => t.type !== 'line').map(snapBoxOf).filter(Boolean) });
         h = s.h;
@@ -2885,16 +2952,16 @@ function startResize(tile, corner, e) {
         if (s.guideX !== null) showGuideV(s.guideX);
         if (s.guideY !== null) showGuideH(s.guideY);
       } else hideGuides();
-      h = clamp(h, BOARD_MIN_H, BOARD_MAX_H);
+      h = clamp(h, BOARD_MIN_H, maxResizeH);
       if (stops(ev)) {
         // the rects at height hh, without moving anything: the biggest that touches nothing new wins
         const rectsAt = (hh) => {
           let all;
           if (members) {
-            const factor = Arrange.clampFactor([...memberStart.values()], hh / start.h, BOARD_MIN_H, BOARD_MAX_H);
+            const factor = Arrange.clampFactor([...memberStart.values()], hh / start.h, BOARD_MIN_H, maxResizeH);
             all = Arrange.scaleAbout(members.map((m) => memberStart.get(m)), groupBB, factor, corner);
           } else {
-            const w = hh * tile.aspect;
+            const w = hh * tileAspect;
             all = [{ x: corner.includes('l') ? start.x + (start.w - w) : start.x, y: corner.includes('t') ? start.y + (start.h - hh) : start.y, w, h: hh }];
           }
           return blockIdx.map((i) => all[i]);
@@ -2902,11 +2969,11 @@ function startResize(tile, corner, e) {
         h = Collide.largest(rectsAt, stopBefore, stopObst, start.h, h);
       }
       if (members) {
-        const factor = Arrange.clampFactor([...memberStart.values()], h / start.h, BOARD_MIN_H, BOARD_MAX_H);
+        const factor = Arrange.clampFactor([...memberStart.values()], h / start.h, BOARD_MIN_H, maxResizeH);
         const rects = Arrange.scaleAbout(members.map((m) => memberStart.get(m)), groupBB, factor, corner);
         members.forEach((m, i) => { m.board = { ...rects[i] }; layoutTile(m); if (m.freeAspect) renderTextTile(m); });
       } else {
-        const w = h * tile.aspect;
+        const w = h * tileAspect;
         const b = tile.board;
         if (corner.includes('l')) b.x = start.x + (start.w - w);
         if (corner.includes('t')) b.y = start.y + (start.h - h);
@@ -3032,8 +3099,18 @@ function attachTileDrag(tile) {
         // everything selected moves together, non-sticky group or not; a sticky group moves whole
         group = Select.dragSet(tile, [...selection], single, Select.MOVE).filter((t) => !t.locked); // (locked tiles stay put)
         movingSet = new Set(group);
-        // a frame or calendar takes what is in it along (2026-11-15 / 2026-11-30)
-        for (const f of [...group]) if (f.frame || f.calendar) for (const c of frameContents(f)) if (!movingSet.has(c)) { group.push(c); movingSet.add(c); }
+        // a frame takes what is in it along (2026-11-15)
+        // DISABLED (2026-12-02): calendars no longer auto-grab every overlapping tile when dragged
+        // (on dense/zoomed-out boards that dragged unrelated images across the whole board).
+        // Hold Shift while dragging a calendar header, or use "Select what is in it", to move its contents along.
+        // for (const f of [...group]) if (f.frame || f.calendar) for (const c of frameContents(f)) if (!movingSet.has(c)) { group.push(c); movingSet.add(c); }
+        for (const f of [...group]) {
+          if (f.frame) {
+            for (const c of frameContents(f)) if (!movingSet.has(c)) { group.push(c); movingSet.add(c); }
+          } else if (f.calendar && e.shiftKey) {
+            for (const c of calendarContents(f)) if (!movingSet.has(c)) { group.push(c); movingSet.add(c); }
+          }
+        }
         // an arrow held by a tile that is not moving stays where it is: its ends move it (2026-11-15)
         const held = group.filter((t) => t.type === 'line' && t.ends && t.ends.some((en) => en && !group.some((g) => g.id === en.id)));
         if (held.length) { group = group.filter((t) => !held.includes(t)); movingSet = new Set(group); if (!group.length) setStatus('This arrow is held by what it points at – drag its round ends to move it', 4000); }
@@ -3234,8 +3311,10 @@ function startLasso(e, lockedHit = null) {
       const B = t.board;
       // (a tile the whole lasso lies inside is what it was drawn on, a background: not taken)
       if (B.x <= a.x && B.y <= a.y && B.x + B.w >= b.x && B.y + B.h >= b.y) continue;
-      // (a frame or calendar only when all of it is inside the lasso, as in Miro)
-      if ((t.frame || t.calendar) && !(B.x >= a.x && B.y >= a.y && B.x + B.w <= b.x && B.y + B.h <= b.y)) continue;
+      // (a frame only when all of it is inside the lasso, as in Miro; calendars select when touched
+      // from outside, while the enclosing check above still skips a calendar you draw a lasso inside)
+      // if ((t.frame || t.calendar) && !(B.x >= a.x && B.y >= a.y && B.x + B.w <= b.x && B.y + B.h <= b.y)) continue;
+      if (t.frame && !(B.x >= a.x && B.y >= a.y && B.x + B.w <= b.x && B.y + B.h <= b.y)) continue;
       if (B.x < b.x && B.x + B.w > a.x && B.y < b.y && B.y + B.h > a.y) hits.add(t);
     }
     // a sticky group is lassoed as one
@@ -4823,7 +4902,7 @@ function addTextTile(record = {}) {
   el.addEventListener('contextmenu', (e) => {
     e.preventDefault(); e.stopPropagation();
     if (tile.frame) { showRowMenu(e, frameMenuItems(tile)); return; }
-    if (tile.calendar) { showRowMenu(e, calendarMenuItems(tile)); return; }
+    if (tile.calendar) { showRowMenu(e, calendarMenuItems(tile, e)); return; }
     if (tile.links) { showRowMenu(e, linksMenuItems(tile, e)); return; }
     if (tile.todo) { showRowMenu(e, todoMenuItems(tile, e)); return; }
     showRowMenu(e, [['Edit', () => beginTextEdit(tile)], ...stackMenuItems(tile), lockMenuItem(tile), ['Remove', () => removeTile(tile)]]);
@@ -5087,14 +5166,116 @@ const rotatable = (t) => t && t.board && t.type !== 'line' && !t.locked && !t.ed
 function rotTarget() { if (!isBoard() || IS_VIEW || selection.size !== 1) return null; const t = [...selection][0]; return tiles.includes(t) && rotatable(t) && !(cropping && cropping.tile === t) ? t : null; }
 function updateRotateHandle() {
   const t = rotTarget();
-  if (!t) { rotHandle.hidden = true; return; }
+  if (!t) { rotHandle.hidden = true; }
+  else {
+    const b = t.board, a = (t.rotation || 0) * Math.PI / 180;
+    const cx = b.x + b.w / 2, cy = b.y + b.h / 2, off = b.h / 2 + 26 / board.zoom;
+    const x = cx + Math.sin(a) * off, y = cy - Math.cos(a) * off;
+    rotHandle.style.left = (x * board.zoom + board.panX) + 'px';
+    rotHandle.style.top = (y * board.zoom + board.panY) + 'px';
+    rotHandle.hidden = false;
+  }
+  updateGrabHandle();
+}
+
+// ---- the square guarantee-grab handle below a selected sticky note (always grabbable, even when tiny or editing) ----
+const grabHandle = document.createElement('div');
+grabHandle.className = 'grab-handle';
+grabHandle.title = 'Drag to move this sticky note';
+grabHandle.hidden = true;
+grid.appendChild(grabHandle);
+
+const isStickyNoteTile = (t) => !!(
+  t && t.board && t.type === 'text' && t.style && t.style.box === 'fixed'
+  && !t.frame && !t.calendar && !t.links && !t.todo && !t.locked
+);
+function grabTarget() {
+  if (!isBoard() || IS_VIEW || selection.size !== 1) return null;
+  const t = [...selection][0];
+  return tiles.includes(t) && isStickyNoteTile(t) && !(cropping && cropping.tile === t) ? t : null;
+}
+function updateGrabHandle() {
+  const t = grabTarget();
+  if (!t) { grabHandle.hidden = true; return; }
   const b = t.board, a = (t.rotation || 0) * Math.PI / 180;
   const cx = b.x + b.w / 2, cy = b.y + b.h / 2, off = b.h / 2 + 26 / board.zoom;
-  const x = cx + Math.sin(a) * off, y = cy - Math.cos(a) * off;
-  rotHandle.style.left = (x * board.zoom + board.panX) + 'px';
-  rotHandle.style.top = (y * board.zoom + board.panY) + 'px';
-  rotHandle.hidden = false;
+  const x = cx - Math.sin(a) * off, y = cy + Math.cos(a) * off;
+  grabHandle.style.left = (x * board.zoom + board.panX) + 'px';
+  grabHandle.style.top = (y * board.zoom + board.panY) + 'px';
+  grabHandle.hidden = false;
 }
+grabHandle.addEventListener('pointerdown', (e) => {
+  const tile = grabTarget();
+  if (!tile || e.button !== 0) return;
+  e.preventDefault();
+  e.stopPropagation();
+  if (tile.editing) endTextEdit(tile);
+  try { grabHandle.setPointerCapture(e.pointerId); } catch {}
+  const startX = e.clientX, startY = e.clientY;
+  const group = [tile];
+  const movingSet = new Set(group);
+  rememberStart();
+  const stopZones = Collide.zones(group.filter(blocksMoves).map((t) => startPos.get(t)), stopObstacles(movingSet));
+  const undoEntry = recordMove(tiles.filter((t) => t.board));
+  let lastFree = { x: 0, y: 0 };
+  let moved = false;
+  let lastDragAlt = false;
+  tile.el.classList.add('dragging');
+  document.body.classList.add('tile-dragging');
+
+  const onMove = (ev) => {
+    const dx = ev.clientX - startX, dy = ev.clientY - startY;
+    if (!moved && Math.hypot(dx, dy) < 2) return;
+    moved = true;
+    const s0 = startPos.get(tile);
+    let nx = s0.x + dx / board.zoom, ny = s0.y + dy / board.zoom;
+    if (!ev.altKey) {
+      const s = snapRect({ x: nx, y: ny, w: s0.w, h: s0.h }, movingSet);
+      nx = s.x; ny = s.y;
+      const gr = applyCalendarGridResist({ x: nx, y: ny, w: s0.w, h: s0.h });
+      if (guideV.hidden && gr.snapX !== null) { nx = gr.x; guideV.style.left = (gr.snapX * board.zoom + board.panX) + 'px'; guideV.hidden = false; }
+      if (guideH.hidden && gr.snapY !== null) { ny = gr.y; guideH.style.top = (gr.snapY * board.zoom + board.panY) + 'px'; guideH.hidden = false; }
+    } else hideGuides();
+    let shiftX = nx - s0.x, shiftY = ny - s0.y;
+    if (!board.linked && !ev.altKey && stopZones && stopZones.length) {
+      const p = Collide.move(stopZones, lastFree, { x: shiftX, y: shiftY });
+      if (p.x !== shiftX) guideV.hidden = true;
+      if (p.y !== shiftY) guideH.hidden = true;
+      shiftX = p.x; shiftY = p.y; lastFree = p;
+    }
+    tile.board.x = s0.x + shiftX;
+    tile.board.y = s0.y + shiftY;
+    layoutTile(tile);
+    if (board.linked && !ev.altKey) resolveOverlaps(movingSet);
+    lastDragAlt = !!ev.altKey;
+    updateTextToolbar();
+  };
+
+  let ended = false;
+  const onUp = () => {
+    if (ended) return;
+    ended = true;
+    activeInteractions.delete(onUp);
+    grabHandle.removeEventListener('pointermove', onMove);
+    grabHandle.removeEventListener('pointerup', onUp);
+    grabHandle.removeEventListener('pointercancel', onUp);
+    grabHandle.removeEventListener('lostpointercapture', onUp);
+    hideGuides();
+    tile.el.classList.remove('dragging');
+    document.body.classList.remove('tile-dragging');
+    if (moved) {
+      if (!lastDragAlt) applyCalendarStackAfterDrag(group, startPos);
+      finishRects(undoEntry);
+      tile.guard.afterDrag();
+    }
+    updateTextToolbar();
+  };
+  grabHandle.addEventListener('pointermove', onMove);
+  grabHandle.addEventListener('pointerup', onUp);
+  grabHandle.addEventListener('pointercancel', onUp);
+  grabHandle.addEventListener('lostpointercapture', onUp);
+  activeInteractions.add(onUp);
+});
 rotHandle.addEventListener('pointerdown', (e) => {
   const t = rotTarget();
   if (!t || e.button !== 0) return;
@@ -6483,8 +6664,10 @@ document.getElementById('add-todo').addEventListener('click', () => addTodoBlock
 // It behaves like a Frame (background layer, lassoable inside, header moves its contents, never pushes
 // neighbours) with exact Gregorian weekday alignment (4, 5, or 6 week rows) and a live toggle between
 // Freeform and Neat Stack placement inside day cells.
+let rmState = { version: 2, lastSyncedAt: null, subscriptions: [], transactions: [], connected: false };
+
 function calendarBodyAt(target) {
-  if (!target || !target.closest || target.closest('button, input, select, textarea, .handle, .cal-head')) return null;
+  if (!target || !target.closest || target.closest('button, input, select, textarea, .handle, .cal-head, .cal-sub-icon, .cal-sub-more')) return null;
   const el = target.closest('.tile.is-calendar');
   const t = el && tiles.find((x) => x.el === el);
   return t && t.board && !t.editing ? t : null;
@@ -6515,6 +6698,12 @@ function syncCalendarScale(tile) {
   const wrap = tile.el.querySelector('.cal-wrap');
   if (!wrap) return;
   const m = Calendar.metrics(tile.calendar, tile.board);
+  const bw = Math.max(1.2, m.cellW * 0.0075);
+  const outerBw = Math.max(1.5, m.cellW * 0.009);
+  const framePad = Math.max(10, m.cellW * 0.075);
+  wrap.style.setProperty('--cal-bw', bw.toFixed(2) + 'px');
+  wrap.style.setProperty('--cal-outer-bw', outerBw.toFixed(2) + 'px');
+  wrap.style.setProperty('--cal-frame-pad', framePad.toFixed(2) + 'px');
   const head = wrap.querySelector('.cal-head');
   const dow = wrap.querySelector('.cal-dow');
   if (head) {
@@ -6545,10 +6734,17 @@ function renderCalendar(tile) {
   if (wrap) wrap.remove();
   wrap = document.createElement('div');
   wrap.className = 'cal-wrap';
+  if (cal.theme === 'light') wrap.classList.add('cal-theme-light');
+  else if (cal.theme === 'dark') wrap.classList.add('cal-theme-dark');
+  else if (cal.theme === 'custom' && cal.customColors) {
+    wrap.classList.add('cal-theme-custom');
+    const pal = Calendar.customPalette(cal.customColors);
+    for (const [k, v] of Object.entries(pal)) wrap.style.setProperty(k, v);
+  }
 
   const head = document.createElement('div');
   head.className = 'cal-head';
-  head.title = 'Drag to move this calendar and everything on its days';
+  head.title = 'Drag to move this calendar (hold Shift to also move items inside its days)';
 
   const leftCtrl = document.createElement('div');
   leftCtrl.className = 'cal-controls';
@@ -6560,6 +6756,26 @@ function renderCalendar(tile) {
   prevBtn.addEventListener('pointerdown', (e) => e.stopPropagation());
   prevBtn.addEventListener('click', (e) => { e.stopPropagation(); addAdjacentCalendar(tile, -1); });
   leftCtrl.appendChild(prevBtn);
+
+  // Compact 3D sticky-note stack right of + Prev: click & drag to peel a sticky note off the pile
+  const notePadBtn = document.createElement('button');
+  notePadBtn.type = 'button';
+  notePadBtn.className = 'cal-note-pad';
+  notePadBtn.title = 'Drag a sticky note off the stack onto any day (or click to drop one)';
+  notePadBtn.setAttribute('aria-label', 'Drag a sticky note off the stack');
+  notePadBtn.innerHTML = `<svg viewBox="2 2.5 23.5 23.5" aria-hidden="true">
+    <rect x="6.8" y="8.8" width="17.8" height="16.8" rx="2" fill="#92400e" opacity="0.55"/>
+    <rect x="5.6" y="7.2" width="17.8" height="16.8" rx="2" fill="#d97706"/>
+    <rect x="4.4" y="5.6" width="17.8" height="16.8" rx="2" fill="#f59e0b"/>
+    <g class="cal-note-top">
+      <path d="M4.2 3.6h15.2a1.5 1.5 0 0 1 1.5 1.5V15.5l-5.4 5.4H4.2A1.5 1.5 0 0 1 2.7 19.4V5.1A1.5 1.5 0 0 1 4.2 3.6Z" fill="#fde047" stroke="#a16207" stroke-width="0.95"/>
+      <path d="M4.2 3.6h15.2a1.5 1.5 0 0 1 1.5 1.5v2.3H2.7V5.1A1.5 1.5 0 0 1 4.2 3.6Z" fill="#facc15"/>
+      <path d="M15.5 20.9v-4.4a1 1 0 0 1 1-1h4.4Z" fill="#fef08a" stroke="#a16207" stroke-width="0.75" stroke-linejoin="round"/>
+    </g>
+  </svg>`;
+  notePadBtn.addEventListener('pointerdown', (e) => startCalendarNoteDrag(tile, e));
+  notePadBtn.addEventListener('click', (e) => e.stopPropagation());
+  leftCtrl.appendChild(notePadBtn);
 
   const titleEl = document.createElement('div');
   titleEl.className = 'cal-title';
@@ -6580,6 +6796,23 @@ function renderCalendar(tile) {
     toggleCalendarStackMode(tile);
   });
 
+  const rmBtn = document.createElement('button');
+  rmBtn.type = 'button';
+  rmBtn.className = 'cal-btn cal-rm-btn' + (rmState.connected ? ' connected' : '');
+  const rmDot = document.createElement('span');
+  rmDot.className = 'cal-rm-dot';
+  rmBtn.appendChild(rmDot);
+  rmBtn.appendChild(document.createTextNode(rmState.connected ? 'Sync RM' : 'Rocket Money'));
+  rmBtn.title = rmState.lastSyncedAt
+    ? `Rocket Money synced ${rmFormatSyncedTime(rmState.lastSyncedAt)}. Click to refresh; Shift+click to manage.`
+    : 'Sync recurring subscriptions from Rocket Money (Shift+click to manage manually)';
+  rmBtn.addEventListener('pointerdown', (e) => e.stopPropagation());
+  rmBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (e.shiftKey) openRmDialog();
+    else triggerRmSync({ quick: false });
+  });
+
   const nextBtn = document.createElement('button');
   nextBtn.type = 'button';
   nextBtn.className = 'cal-btn';
@@ -6588,12 +6821,12 @@ function renderCalendar(tile) {
   nextBtn.addEventListener('pointerdown', (e) => e.stopPropagation());
   nextBtn.addEventListener('click', (e) => { e.stopPropagation(); addAdjacentCalendar(tile, 1); });
 
+  rightCtrl.appendChild(rmBtn);
   rightCtrl.appendChild(modeBtn);
   rightCtrl.appendChild(nextBtn);
   head.appendChild(leftCtrl);
   head.appendChild(titleEl);
   head.appendChild(rightCtrl);
-  wrap.appendChild(head);
 
   const dowRow = document.createElement('div');
   dowRow.className = 'cal-dow';
@@ -6603,7 +6836,10 @@ function renderCalendar(tile) {
     dc.textContent = name;
     dowRow.appendChild(dc);
   }
-  wrap.appendChild(dowRow);
+
+  const monthSubs = (cal.showSubscriptions !== false && typeof RocketMoney !== 'undefined' && rmState.subscriptions.length)
+    ? RocketMoney.occurrencesForMonth(rmState.subscriptions, cal.year, cal.month)
+    : null;
 
   const gridEl = document.createElement('div');
   gridEl.className = 'cal-grid';
@@ -6622,12 +6858,80 @@ function renderCalendar(tile) {
       num.className = 'cal-num';
       num.textContent = String(cell.day);
       ce.appendChild(num);
+
+      const dayItems = monthSubs && monthSubs.byDay[cell.day];
+      if (dayItems && dayItems.length) {
+        const subsWrap = document.createElement('div');
+        subsWrap.className = 'cal-subs';
+        const maxIcons = 6;
+        const shown = dayItems.length > maxIcons ? dayItems.slice(0, maxIcons - 1) : dayItems;
+        for (const sub of shown) {
+          const ib = document.createElement('button');
+          ib.type = 'button';
+          ib.className = 'cal-sub-icon' + (sub.isTrialEnd ? ' is-trial-end' : '');
+          const amtStr = RocketMoney.formatAmount(sub.displayAmount);
+          const trialNote = sub.isTrialEnd ? ' · Trial ends' : (sub.isTrial && sub.endDate ? ` · Trial ends ${sub.endDate}` : '');
+          ib.title = `${sub.displayName}${amtStr ? ' — ' + amtStr : ''} (${RocketMoney.cadenceLabel(sub.displayCadence)}${trialNote})`;
+          if (sub.iconDataUrl) {
+            const img = document.createElement('img');
+            img.src = sub.iconDataUrl;
+            img.alt = sub.displayName;
+            img.draggable = false;
+            ib.appendChild(img);
+          } else {
+            ib.classList.add('is-monogram');
+            ib.style.background = sub.color || RocketMoney.colorForName(sub.displayName);
+            ib.textContent = RocketMoney.initials(sub.displayName);
+          }
+          ib.addEventListener('pointerdown', (e) => e.stopPropagation());
+          ib.addEventListener('dblclick', (e) => e.stopPropagation());
+          ib.addEventListener('click', (e) => {
+            e.stopPropagation();
+            openRmDayPopover(ib, cal.year, cal.month, cell.day, dayItems);
+          });
+          subsWrap.appendChild(ib);
+        }
+        if (dayItems.length > maxIcons) {
+          const more = document.createElement('button');
+          more.type = 'button';
+          more.className = 'cal-sub-more';
+          const extra = dayItems.length - (maxIcons - 1);
+          more.textContent = `+${extra}`;
+          more.title = dayItems.map((s) => `${s.displayName}${RocketMoney.formatAmount(s.displayAmount) ? ' ' + RocketMoney.formatAmount(s.displayAmount) : ''}`).join('\n');
+          more.addEventListener('pointerdown', (e) => e.stopPropagation());
+          more.addEventListener('dblclick', (e) => e.stopPropagation());
+          more.addEventListener('click', (e) => {
+            e.stopPropagation();
+            openRmDayPopover(more, cal.year, cal.month, cell.day, dayItems);
+          });
+          subsWrap.appendChild(more);
+        }
+        ce.appendChild(subsWrap);
+      }
     }
     gridEl.appendChild(ce);
   }
-  wrap.appendChild(gridEl);
+  const inner = document.createElement('div');
+  inner.className = 'cal-inner';
+  inner.appendChild(head);
+  inner.appendChild(dowRow);
+  inner.appendChild(gridEl);
+  wrap.appendChild(inner);
   bubble.appendChild(wrap);
   syncCalendarScale(tile);
+}
+
+function calendarContents(calTile) {
+  if (!calTile || !calTile.calendar || !calTile.board) return [];
+  const m = Calendar.metrics(calTile.calendar, calTile.board);
+  const calArea = calTile.board.w * calTile.board.h;
+  return tiles.filter((t) => {
+    if (t === calTile || !t.board || t.locked || t.frame || t.calendar) return false;
+    const cx = t.board.x + t.board.w / 2;
+    const cy = t.board.y + t.board.h / 2;
+    if (cx <= m.gridX || cx >= m.gridX + m.gridW || cy <= m.gridY || cy >= m.gridY + m.gridH) return false;
+    return (t.board.w * t.board.h) < calArea;
+  });
 }
 
 function calendarDayTiles(calTile, day) {
@@ -6815,11 +7119,21 @@ function addCalendar({ year, month, weekStart = 0, stackMode = 'free', span = 1,
   const now = new Date();
   const baseY = year || now.getFullYear();
   const baseM = month || (now.getMonth() + 1);
-  const cw = cellW || Math.round(Calendar.DEFAULT_CELL_W / Math.min(board.zoom, 1));
-  const ch = cellH || Math.round(Calendar.DEFAULT_CELL_H / Math.min(board.zoom, 1));
   const count = Math.max(1, Math.min(12, Math.trunc(span) || 1));
   const cols = count === 12 ? 4 : count;
   const rows = Math.ceil(count / cols);
+  // Size newly added calendars to fit comfortably inside the current viewport instead of
+  // blowing up larger than the screen on zoomed-out boards.
+  const zoom = Math.max(board.zoom || 1, 0.0001);
+  const viewW = Math.max(400, (grid && grid.clientWidth) || window.innerWidth || 1280);
+  const viewH = Math.max(300, (grid && grid.clientHeight) || window.innerHeight || 720);
+  const targetFrac = count === 1 ? 0.52 : 0.72;
+  const maxScreenCellW = (viewW * targetFrac) / (cols * 7 + (cols - 1) * 0.35);
+  const maxScreenCellH = (viewH * targetFrac) / (rows * (Calendar.HEADER_UNITS + Calendar.DOW_UNITS + 6) + (rows - 1) * 0.45);
+  const screenCellW = Math.min(Calendar.DEFAULT_CELL_W, maxScreenCellW, maxScreenCellH * (Calendar.DEFAULT_CELL_W / Calendar.DEFAULT_CELL_H));
+  const screenCellH = screenCellW * (Calendar.DEFAULT_CELL_H / Calendar.DEFAULT_CELL_W);
+  const cw = cellW || Math.max(24, Math.round(screenCellW / zoom));
+  const ch = cellH || Math.max(20, Math.round(screenCellH / zoom));
   const gapX = Math.round(cw * 0.35);
   const gapY = Math.round(ch * 0.45);
   const monthW = Math.round(7 * cw);
@@ -6866,7 +7180,16 @@ function addAdjacentCalendar(tile, delta) {
   const gap = Math.round(m.cellW * 0.25);
   const x = delta < 0 ? Math.round(tile.board.x - sz.w - gap) : Math.round(tile.board.x + tile.board.w + gap);
   const box = { x, y: Math.round(tile.board.y), w: sz.w, h: sz.h };
-  const nextCal = Calendar.normalize({ year: ym.year, month: ym.month, weekStart: cal.weekStart, stackMode: cal.stackMode, gridResist: cal.gridResist });
+  const nextCal = Calendar.normalize({
+    year: ym.year,
+    month: ym.month,
+    weekStart: cal.weekStart,
+    stackMode: cal.stackMode,
+    gridResist: cal.gridResist,
+    showSubscriptions: cal.showSubscriptions,
+    theme: cal.theme,
+    customColors: cal.customColors,
+  });
   const nextTile = addTextTile({ text: Calendar.summary(nextCal), style: calendarLook(), board: box, calendar: nextCal });
   if (!nextTile) return null;
   sendToBack(nextTile);
@@ -6875,18 +7198,280 @@ function addAdjacentCalendar(tile, delta) {
   return nextTile;
 }
 
-function calendarMenuItems(tile) {
+function calendarNoteSpec(calTile) {
+  const m = Calendar.metrics(calTile.calendar, calTile.board);
+  const side = Math.max(24, Math.min(m.cellW * 0.28, m.cellH * 0.28));
+  const fill = lastNoteColor || TextTile.NOTE_COLORS[0];
+  const style = TextTile.normalize({
+    font: 'Segoe UI',
+    size: Math.max(9, Math.round(side * 0.16)),
+    color: fill === '#000000' ? '#ffffff' : '#1a1a1a',
+    align: 'center',
+    valign: 'middle',
+    bubble: true,
+    fill,
+    outline: '#00000000',
+    outlineWidth: 0,
+    box: 'fixed',
+    fit: true,
+    shadow: true,
+    radius: Math.max(2, Math.round(side * 0.03)),
+    padding: Math.max(3, Math.round(side * 0.08)),
+  });
+  return { side, style };
+}
+
+function addStickyNoteOnCalendar(calTile, atPoint) {
+  if (!isBoard() || IS_VIEW || !calTile || !calTile.calendar || !calTile.board) return null;
+  const { side, style } = calendarNoteSpec(calTile);
+  const pt = atPoint || { x: calTile.board.x + calTile.board.w / 2, y: calTile.board.y + calTile.board.h / 2 };
+  const note = addTextTile({
+    text: '',
+    style,
+    board: { x: pt.x - side / 2, y: pt.y - side / 2, w: side, h: side },
+  });
+  if (!note) return null;
+  bringToFront(note);
+  applyCalendarStackAfterDrag([note], new Map());
+  note.isNew = true;
+  selectOnly(note);
+  updateChrome();
+  markOnBoard();
+  beginTextEdit(note);
+  return note;
+}
+
+function startCalendarNoteDrag(calTile, e) {
+  if (!isBoard() || IS_VIEW || !calTile || !calTile.calendar || !calTile.board) return;
+  if (e.button !== 0) return;
+  e.stopPropagation();
+  e.preventDefault();
+
+  const { side, style: noteStyle } = calendarNoteSpec(calTile);
+
+  const startClientX = e.clientX;
+  const startClientY = e.clientY;
+  const p0 = toCanvas(e.clientX, e.clientY);
+  const note = addTextTile({
+    text: '',
+    style: noteStyle,
+    board: { x: p0.x - side / 2, y: p0.y - side / 2, w: side, h: side },
+  });
+  if (!note) return;
+  bringToFront(note);
+  note.el.classList.add('dragging');
+  document.body.classList.add('tile-dragging');
+
+  let moved = false;
+  let ended = false;
+  let lastAlt = false;
+
+  const onMove = (ev) => {
+    if (ended) return;
+    if (!moved && Math.hypot(ev.clientX - startClientX, ev.clientY - startClientY) >= 5) moved = true;
+    const pt = toCanvas(ev.clientX, ev.clientY);
+    let nx = pt.x - side / 2;
+    let ny = pt.y - side / 2;
+    lastAlt = !!ev.altKey;
+    hideGuides();
+    if (!ev.altKey) {
+      const gr = applyCalendarGridResist({ x: nx, y: ny, w: side, h: side });
+      if (gr.snapX !== null) { nx = gr.x; showGuideV(gr.snapX); }
+      if (gr.snapY !== null) { ny = gr.y; showGuideH(gr.snapY); }
+    }
+    note.board.x = nx;
+    note.board.y = ny;
+    layoutTile(note);
+  };
+
+  const cleanup = () => {
+    ended = true;
+    activeInteractions.delete(cancel);
+    window.removeEventListener('pointermove', onMove, true);
+    window.removeEventListener('pointerup', onUp, true);
+    window.removeEventListener('pointercancel', cancel, true);
+    window.removeEventListener('keydown', onKey, true);
+    hideGuides();
+    note.el.classList.remove('dragging');
+    document.body.classList.remove('tile-dragging');
+  };
+
+  const cancel = () => {
+    if (ended) return;
+    cleanup();
+    removeTile(note, { record: false });
+  };
+
+  const onKey = (ev) => {
+    if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); cancel(); }
+  };
+
+  const onUp = (ev) => {
+    if (ended) return;
+    cleanup();
+    // Plain click without dragging: drop cleanly onto today's cell (if this month) or day 1
+    if (!moved) {
+      const now = new Date();
+      const targetDay = (now.getFullYear() === calTile.calendar.year && (now.getMonth() + 1) === calTile.calendar.month)
+        ? now.getDate()
+        : 1;
+      const cell = Calendar.cellRect(calTile.calendar, calTile.board, targetDay);
+      if (cell) {
+        note.board.x = cell.x + (cell.w - side) / 2;
+        note.board.y = cell.bodyY + Math.max(4, (cell.bodyH - side) / 2);
+        layoutTile(note);
+      }
+    }
+    if (!lastAlt && !(ev && ev.altKey)) {
+      applyCalendarStackAfterDrag([note], new Map());
+    }
+    note.isNew = true;
+    selectOnly(note);
+    updateChrome();
+    markOnBoard();
+    beginTextEdit(note);
+  };
+
+  window.addEventListener('pointermove', onMove, true);
+  window.addEventListener('pointerup', onUp, true);
+  window.addEventListener('pointercancel', cancel, true);
+  window.addEventListener('keydown', onKey, true);
+  activeInteractions.add(cancel);
+}
+
+function isCalendarVisuallyLight(cal) {
+  if (!cal) return false;
+  if (cal.theme === 'light') return true;
+  if (cal.theme === 'dark') return false;
+  if (cal.theme === 'custom' && cal.customColors && cal.customColors.bg) {
+    const h = cal.customColors.bg.replace('#', '');
+    if (h.length === 6) {
+      const r = parseInt(h.slice(0, 2), 16), g = parseInt(h.slice(2, 4), 16), b = parseInt(h.slice(4, 6), 16);
+      return (0.299 * r + 0.587 * g + 0.114 * b) > 140;
+    }
+  }
+  return layout.background === 'light';
+}
+
+function setCalendarTheme(tile, theme, customColors = null, { applyToSelected = true } = {}) {
+  if (IS_VIEW || !tile || !tile.calendar || tile.locked) return;
+  const targets = applyToSelected && selection.has(tile)
+    ? [...selection].filter((t) => t.calendar && !t.locked && tiles.includes(t))
+    : [tile];
+  for (const t of targets) {
+    const before = Calendar.clone(t.calendar);
+    const next = Calendar.normalize({
+      ...before,
+      theme,
+      customColors: theme === 'custom' ? (customColors || before.customColors || Calendar.DEFAULT_CUSTOM_COLORS) : before.customColors,
+    });
+    setCalendar(t, next);
+    undoStack.push({
+      kind: 'calendar',
+      label: `calendar: ${theme} theme`,
+      tile: t,
+      before,
+      after: Calendar.clone(next),
+    });
+  }
+  const label = theme === 'light' ? 'Light (white)' : theme === 'dark' ? 'Dark' : theme === 'custom' ? 'Custom colors' : 'Auto theme';
+  setStatus(targets.length > 1 ? `${targets.length} calendars: ${label}` : `${Calendar.title(tile.calendar)}: ${label}`, 2500);
+}
+
+let calColorTarget = null;
+const CAL_COLOR_PRESETS = [
+  ['White', { bg: '#ffffff', head: '#e8eef7', text: '#161b22', border: '#64748b', accent: '#2563eb' }],
+  ['Warm Paper', { bg: '#fdf8ee', head: '#f3e5c8', text: '#2b2116', border: '#d8c5a0', accent: '#c2410c' }],
+  ['Dark Slate', { bg: '#1c1d22', head: '#262933', text: '#eef0f4', border: '#363a46', accent: '#4f8cff' }],
+  ['Midnight', { bg: '#0f172a', head: '#1e293b', text: '#f1f5f9', border: '#334155', accent: '#38bdf8' }],
+  ['Sage', { bg: '#f2f7f3', head: '#dbece0', text: '#14261c', border: '#b3cdb9', accent: '#15803d' }],
+  ['Rose', { bg: '#fff5f7', head: '#fce0e7', text: '#2f1520', border: '#e5b8c6', accent: '#db2777' }],
+];
+
+function readCalColorInputs() {
+  return Calendar.normalizeColors({
+    bg: document.getElementById('cc-bg').value,
+    head: document.getElementById('cc-head').value,
+    text: document.getElementById('cc-text').value,
+    border: document.getElementById('cc-border').value,
+    accent: document.getElementById('cc-accent').value,
+  });
+}
+
+function writeCalColorInputs(colors) {
+  const c = Calendar.normalizeColors(colors);
+  document.getElementById('cc-bg').value = c.bg;
+  document.getElementById('cc-head').value = c.head;
+  document.getElementById('cc-text').value = c.text;
+  document.getElementById('cc-border').value = c.border;
+  document.getElementById('cc-accent').value = c.accent;
+  updateCalColorPreview();
+}
+
+function updateCalColorPreview() {
+  const prev = document.getElementById('cal-color-preview');
+  if (!prev) return;
+  const pal = Calendar.customPalette(readCalColorInputs());
+  for (const [k, v] of Object.entries(pal)) prev.style.setProperty(k, v);
+}
+
+function openCalColorDialog(tile) {
+  if (IS_VIEW || !tile || !tile.calendar || tile.locked) return;
+  const dlg = document.getElementById('cal-color-dialog');
+  if (!dlg) return;
+  calColorTarget = tile;
+  const cal = tile.calendar;
+  const seed = cal.customColors
+    || (isCalendarVisuallyLight(cal) ? CAL_COLOR_PRESETS[0][1] : CAL_COLOR_PRESETS[2][1]);
+  writeCalColorInputs(seed);
+  const selCals = [...selection].filter((t) => t.calendar && !t.locked && tiles.includes(t));
+  const allWrap = document.getElementById('cc-all-wrap');
+  const allChk = document.getElementById('cc-all');
+  if (allWrap && allChk) {
+    const multi = selCals.length > 1 && selection.has(tile);
+    allWrap.hidden = !multi;
+    allChk.checked = multi;
+  }
+  dlg.hidden = false;
+}
+
+function toggleCalendarSubscriptions(tile) {
+  if (IS_VIEW || !tile || !tile.calendar || tile.locked) return;
+  const before = Calendar.clone(tile.calendar);
+  const after = Calendar.normalize({ ...before, showSubscriptions: !(before.showSubscriptions !== false) });
+  setCalendar(tile, after);
+  undoStack.push({
+    kind: 'calendar',
+    label: after.showSubscriptions ? 'calendar: show subscriptions' : 'calendar: hide subscriptions',
+    tile,
+    before,
+    after: Calendar.clone(after),
+  });
+  setStatus(after.showSubscriptions ? `${Calendar.title(after)}: Subscriptions shown` : `${Calendar.title(after)}: Subscriptions hidden`, 2500);
+}
+
+function calendarMenuItems(tile, e = null) {
   const cal = tile.calendar;
   const isStack = cal.stackMode === 'stack';
   const hasResist = cal.gridResist !== false;
+  const hasSubs = cal.showSubscriptions !== false;
+  const isLight = isCalendarVisuallyLight(cal);
+  const clickPt = e && Number.isFinite(e.clientX) ? toCanvas(e.clientX, e.clientY) : null;
   return [
+    ['Add sticky note here', () => addStickyNoteOnCalendar(tile, clickPt), tile.locked],
+    ['Sync Rocket Money…', () => triggerRmSync({ quick: false })],
+    ['Add from Rocket Money charges…', () => openRmDialog({ tab: 'txs' })],
+    ['Manage subscriptions…', () => openRmDialog()],
+    [(hasSubs ? '☑' : '☐') + ' Show subscriptions', () => toggleCalendarSubscriptions(tile), tile.locked],
+    [isLight ? 'Dark calendar' : 'Light calendar (white)', () => setCalendarTheme(tile, isLight ? 'dark' : 'light'), tile.locked],
+    ['Custom calendar colors…', () => openCalColorDialog(tile), tile.locked],
     [isStack ? 'Switch to Freeform mode' : 'Switch to Neat Stack mode', () => toggleCalendarStackMode(tile), tile.locked],
     [(hasResist ? '☑' : '☐') + ' Grid resistance', () => toggleCalendarGridResist(tile), tile.locked],
     ['Tidy days now', () => tidyCalendar(tile, { recordUndo: true }), tile.locked],
     [cal.weekStart === 1 ? 'Week starts Sunday (Windows)' : 'Week starts Monday', () => toggleCalendarWeekStart(tile), tile.locked],
     ['Add previous month (+ Prev)', () => addAdjacentCalendar(tile, -1)],
     ['Add next month (+ Next)', () => addAdjacentCalendar(tile, 1)],
-    ['Select what is in it', () => { clearSelection(); for (const t of frameContents(tile)) setSelected(t, true); selectionStatus(); }],
+    ['Select what is in it', () => { clearSelection(); for (const t of calendarContents(tile)) setSelected(t, true); selectionStatus(); }],
     lockMenuItem(tile),
     ['Remove', () => removeTile(tile)],
   ];
@@ -6923,6 +7508,46 @@ function openCalendarDialog() {
       addCalendar({ year, month, weekStart, stackMode, span });
     });
   }
+  const cdlg = document.getElementById('cal-color-dialog');
+  if (cdlg) {
+    const closeColors = () => { cdlg.hidden = true; calColorTarget = null; };
+    const presetsEl = document.getElementById('cal-color-presets');
+    if (presetsEl) {
+      for (const [label, cols] of CAL_COLOR_PRESETS) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'cal-color-preset';
+        const sw = document.createElement('span');
+        sw.className = 'cal-color-swatch';
+        sw.style.background = cols.bg;
+        sw.style.borderColor = cols.accent;
+        b.appendChild(sw);
+        b.appendChild(document.createTextNode(label));
+        b.addEventListener('click', () => writeCalColorInputs(cols));
+        presetsEl.appendChild(b);
+      }
+    }
+    for (const id of ['cc-bg', 'cc-head', 'cc-text', 'cc-border', 'cc-accent']) {
+      const inp = document.getElementById(id);
+      if (inp) inp.addEventListener('input', updateCalColorPreview);
+    }
+    document.getElementById('cc-cancel').addEventListener('click', closeColors);
+    cdlg.addEventListener('click', (e) => { if (e.target === cdlg) closeColors(); });
+    cdlg.addEventListener('keydown', (e) => { if (e.key === 'Escape') { e.stopPropagation(); closeColors(); } });
+    document.getElementById('cc-reset').addEventListener('click', () => {
+      const t = calColorTarget;
+      const all = !document.getElementById('cc-all-wrap').hidden && document.getElementById('cc-all').checked;
+      closeColors();
+      if (t) setCalendarTheme(t, 'auto', null, { applyToSelected: all });
+    });
+    document.getElementById('cc-apply').addEventListener('click', () => {
+      const t = calColorTarget;
+      const colors = readCalColorInputs();
+      const all = !document.getElementById('cc-all-wrap').hidden && document.getElementById('cc-all').checked;
+      closeColors();
+      if (t) setCalendarTheme(t, 'custom', colors, { applyToSelected: all });
+    });
+  }
   const btn = document.getElementById('add-calendar');
   if (btn) {
     btn.addEventListener('click', (e) => {
@@ -6937,7 +7562,628 @@ function openCalendarDialog() {
         [`Full year (${y})`, () => addCalendar({ year: y, month: 1, span: 12 })],
         [`Full year (${y + 1})`, () => addCalendar({ year: y + 1, month: 1, span: 12 })],
         ['Pick month & year…', () => openCalendarDialog()],
+        ['Sync Rocket Money…', () => triggerRmSync({ quick: false })],
+        ['Add from Rocket Money charges…', () => openRmDialog({ tab: 'txs' })],
+        ['Manage subscriptions…', () => openRmDialog()],
       ]);
+    });
+  }
+})();
+
+// ---------- Rocket Money calendar subscriptions (sync + popover + manual tweaks) ----------
+let rmPopoverCtx = null; // { year, month, day }
+let rmEditingId = null;
+let rmFormIconDataUrl = '';
+let rmFormIconUrl = '';
+
+function rmFormatSyncedTime(iso) {
+  if (!iso) return '';
+  try {
+    const d = new Date(iso);
+    if (!Number.isFinite(d.getTime())) return '';
+    return d.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+  } catch { return ''; }
+}
+
+function refreshAllCalendars() {
+  for (const t of tiles) {
+    if (t && t.calendar) renderCalendar(t);
+  }
+  const dlg = document.getElementById('rm-dialog');
+  if (dlg && !dlg.hidden) renderRmDialogList();
+  if (rmPopoverCtx) {
+    const pop = document.getElementById('rm-day-popover');
+    if (pop && !pop.hidden) {
+      const m = RocketMoney.occurrencesForMonth(rmState.subscriptions, rmPopoverCtx.year, rmPopoverCtx.month);
+      const items = m.byDay[rmPopoverCtx.day] || [];
+      if (items.length) renderRmPopoverItems(rmPopoverCtx.year, rmPopoverCtx.month, rmPopoverCtx.day, items);
+      else closeRmDayPopover();
+    }
+  }
+}
+
+function applyRmData(data) {
+  if (!data || typeof data !== 'object') return;
+  const norm = typeof RocketMoney !== 'undefined' ? RocketMoney.normalizeStore(data) : { version: 1, lastSyncedAt: null, subscriptions: [] };
+  rmState = { ...norm, connected: !!data.connected };
+  refreshAllCalendars();
+}
+
+async function triggerRmSync({ quick = false, page = 'recurring' } = {}) {
+  if (!window.api) return;
+  const label = page === 'transactions'
+    ? 'Opening Rocket Money Transactions…'
+    : (quick ? 'Refreshing Rocket Money subscriptions…' : 'Opening Rocket Money sync window…');
+  setStatus(label, 4000);
+  if (quick && page === 'recurring' && window.api.rmQuickRefresh) {
+    await window.api.rmQuickRefresh();
+  } else if (window.api.rmOpenSync) {
+    await window.api.rmOpenSync({ page });
+  }
+}
+
+function makeRmAvatar(sub) {
+  const av = document.createElement('div');
+  av.className = 'rm-avatar';
+  if (sub.iconDataUrl) {
+    const img = document.createElement('img');
+    img.src = sub.iconDataUrl;
+    img.alt = sub.displayName || sub.name || '';
+    av.appendChild(img);
+  } else {
+    av.style.background = sub.color || RocketMoney.colorForName(sub.displayName || sub.name);
+    av.textContent = RocketMoney.initials(sub.displayName || sub.name);
+  }
+  return av;
+}
+
+function closeRmDayPopover() {
+  const pop = document.getElementById('rm-day-popover');
+  if (pop) pop.hidden = true;
+  rmPopoverCtx = null;
+}
+
+function renderRmPopoverItems(year, month, day, items) {
+  const titleEl = document.getElementById('rm-pop-title');
+  const totalEl = document.getElementById('rm-pop-total');
+  const listEl = document.getElementById('rm-pop-list');
+  if (!titleEl || !listEl) return;
+
+  titleEl.textContent = `${Calendar.MONTH_NAMES[month - 1] || ''} ${day}, ${year}`;
+  const total = items.reduce((acc, s) => acc + (s.displayAmount || 0), 0);
+  totalEl.textContent = total > 0 ? RocketMoney.formatAmount(total) : '';
+
+  listEl.innerHTML = '';
+  for (const sub of items) {
+    const row = document.createElement('div');
+    row.className = 'rm-pop-item';
+    row.appendChild(makeRmAvatar(sub));
+
+    const meta = document.createElement('div');
+    meta.className = 'rm-pop-meta';
+    const nameEl = document.createElement('div');
+    nameEl.className = 'rm-pop-name';
+    nameEl.textContent = sub.displayName;
+    const subEl = document.createElement('div');
+    subEl.className = 'rm-pop-sub';
+    const trialTag = sub.isTrialEnd
+      ? ' · Trial ends today'
+      : (sub.isTrial && sub.endDate ? ` · Trial ends ${sub.endDate}` : (sub.endDate ? ` · Ends ${sub.endDate}` : ''));
+    subEl.textContent = `${RocketMoney.cadenceLabel(sub.displayCadence)}${trialTag}${sub.source === 'manual' ? ' · Added in Ozy' : ' · Rocket Money'}`;
+    meta.appendChild(nameEl);
+    meta.appendChild(subEl);
+    row.appendChild(meta);
+
+    const amt = document.createElement('div');
+    amt.className = 'rm-pop-amt';
+    amt.textContent = RocketMoney.formatAmount(sub.displayAmount);
+    row.appendChild(amt);
+
+    const btns = document.createElement('div');
+    btns.className = 'rm-pop-btns';
+    const editBtn = document.createElement('button');
+    editBtn.type = 'button';
+    editBtn.textContent = 'Edit';
+    editBtn.addEventListener('click', () => {
+      closeRmDayPopover();
+      openRmDialog({ editId: sub.id });
+    });
+    const hideBtn = document.createElement('button');
+    hideBtn.type = 'button';
+    hideBtn.textContent = sub.source === 'manual' ? 'Del' : 'Hide';
+    hideBtn.title = sub.source === 'manual' ? 'Delete manual subscription' : 'Hide from calendar (preserved on re-sync)';
+    hideBtn.addEventListener('click', async () => {
+      await rmToggleOrDeleteSub(sub.id);
+    });
+    btns.appendChild(editBtn);
+    btns.appendChild(hideBtn);
+    row.appendChild(btns);
+    listEl.appendChild(row);
+  }
+}
+
+function openRmDayPopover(anchorEl, year, month, day, items) {
+  const pop = document.getElementById('rm-day-popover');
+  if (!pop) return;
+  rmPopoverCtx = { year, month, day };
+  renderRmPopoverItems(year, month, day, items);
+  pop.hidden = false;
+  const r = anchorEl.getBoundingClientRect();
+  const pw = pop.offsetWidth || 300;
+  const ph = pop.offsetHeight || 200;
+  let left = r.right + 8;
+  if (left + pw > window.innerWidth - 12) left = Math.max(12, r.left - pw - 8);
+  let top = r.top - 10;
+  if (top + ph > window.innerHeight - 12) top = Math.max(12, window.innerHeight - ph - 12);
+  pop.style.left = `${Math.round(left)}px`;
+  pop.style.top = `${Math.round(top)}px`;
+}
+
+async function rmSaveList(nextSubs) {
+  if (!window.api || !window.api.rmSaveSubscriptions) return;
+  const res = await window.api.rmSaveSubscriptions(nextSubs);
+  if (res && res.data) applyRmData(res.data);
+}
+
+async function rmToggleOrDeleteSub(id) {
+  const cur = rmState.subscriptions.slice();
+  const idx = cur.findIndex((s) => s.id === id);
+  if (idx < 0) return;
+  if (cur[idx].source === 'manual') cur.splice(idx, 1);
+  else cur[idx] = { ...cur[idx], hidden: !cur[idx].hidden };
+  await rmSaveList(cur);
+}
+
+function renderRmFormPreview() {
+  const prev = document.getElementById('rm-f-preview');
+  if (!prev) return;
+  prev.innerHTML = '';
+  const name = (document.getElementById('rm-f-name').value || '').trim() || 'S';
+  prev.appendChild(makeRmAvatar({ name, displayName: name, iconDataUrl: rmFormIconDataUrl, color: RocketMoney.colorForName(name) }));
+}
+
+function openRmForm({ sub = null, charge = null, defaultDate = '' } = {}) {
+  const form = document.getElementById('rm-form');
+  if (!form) return;
+  rmEditingId = sub ? sub.id : null;
+  const eff = sub ? RocketMoney.effectiveSub(sub) : null;
+  document.getElementById('rm-form-title').textContent = sub
+    ? (sub.source === 'rocketmoney' ? `Edit "${sub.name}" (local tweak)` : `Edit "${sub.name}"`)
+    : (charge ? `Add "${charge.name}" to calendar` : 'Add manual subscription / charge');
+  document.getElementById('rm-f-name').value = eff ? eff.displayName : (charge ? charge.name : '');
+  document.getElementById('rm-f-amount').value = eff && eff.displayAmount !== null
+    ? String(eff.displayAmount)
+    : (charge && charge.amount !== null ? String(charge.amount) : '');
+  document.getElementById('rm-f-cadence').value = eff ? eff.displayCadence : 'monthly';
+  const fallbackIso = (charge && charge.date) || defaultDate || RocketMoney.formatIsoDate(new Date().getFullYear(), new Date().getMonth() + 1, new Date().getDate());
+  let dateVal = fallbackIso;
+  if (eff) {
+    if (eff.customDayOfMonth) {
+      const base = RocketMoney.parseIsoDate(eff.anchorDate) || { year: new Date().getFullYear(), month: new Date().getMonth() + 1 };
+      dateVal = RocketMoney.formatIsoDate(base.year, base.month, Math.min(eff.customDayOfMonth, RocketMoney.daysInMonth(base.year, base.month)));
+    } else if (eff.anchorDate) {
+      dateVal = eff.anchorDate;
+    } else {
+      const now = new Date();
+      dateVal = RocketMoney.formatIsoDate(now.getFullYear(), now.getMonth() + 1, Math.min(eff.displayDay || 1, RocketMoney.daysInMonth(now.getFullYear(), now.getMonth() + 1)));
+    }
+  }
+  document.getElementById('rm-f-date').value = dateVal;
+  const trialBox = document.getElementById('rm-f-trial');
+  const endWrap = document.getElementById('rm-f-end-wrap');
+  const endInput = document.getElementById('rm-f-end-date');
+  const hasTrialOrEnd = !!(sub && (sub.isTrial || sub.endDate));
+  if (trialBox) trialBox.checked = hasTrialOrEnd;
+  if (endWrap) endWrap.hidden = !hasTrialOrEnd;
+  if (endInput) endInput.value = (sub && sub.endDate) || '';
+  rmFormIconDataUrl = sub ? (sub.iconDataUrl || '') : (charge ? (charge.iconDataUrl || '') : '');
+  rmFormIconUrl = sub ? (sub.iconUrl || '') : (charge ? (charge.iconUrl || '') : '');
+  document.getElementById('rm-f-icon-url').value = rmFormIconUrl;
+  document.getElementById('rm-f-reset').hidden = !(sub && sub.source === 'rocketmoney');
+  renderRmFormPreview();
+  form.hidden = false;
+  document.getElementById('rm-f-cadence').focus();
+}
+
+let rmActiveTab = 'subs';
+
+function setRmDialogTab(tab) {
+  rmActiveTab = tab === 'txs' ? 'txs' : 'subs';
+  const tSubs = document.getElementById('rm-tab-subs');
+  const tTxs = document.getElementById('rm-tab-txs');
+  const pSubs = document.getElementById('rm-panel-subs');
+  const pTxs = document.getElementById('rm-panel-txs');
+  if (tSubs) tSubs.classList.toggle('on', rmActiveTab === 'subs');
+  if (tTxs) tTxs.classList.toggle('on', rmActiveTab === 'txs');
+  if (pSubs) pSubs.hidden = rmActiveTab !== 'subs';
+  if (pTxs) pTxs.hidden = rmActiveTab !== 'txs';
+  if (rmActiveTab === 'txs') {
+    renderRmTxList();
+    const q = document.getElementById('rm-tx-search');
+    if (q) q.focus();
+  }
+}
+
+function rmFormatShortDate(iso) {
+  const p = RocketMoney.parseIsoDate(iso);
+  if (!p) return iso || '';
+  return `${(Calendar.MONTH_NAMES[p.month - 1] || '').slice(0, 3)} ${p.day}, ${p.year}`;
+}
+
+function renderRmTxList() {
+  const listEl = document.getElementById('rm-tx-list');
+  const countEl = document.getElementById('rm-tx-count');
+  const searchEl = document.getElementById('rm-tx-search');
+  if (!listEl) return;
+  const all = rmState.transactions || [];
+  if (countEl) countEl.textContent = String(all.length);
+  const q = String(searchEl ? searchEl.value : '').trim().toLowerCase();
+
+  listEl.innerHTML = '';
+  if (!all.length) {
+    const empty = document.createElement('div');
+    empty.className = 'rm-empty';
+    empty.textContent = 'No Rocket Money charges synced yet. Click "Sync charges…" above to open your Rocket Money Transactions page and pull recent charges.';
+    listEl.appendChild(empty);
+    return;
+  }
+
+  const filtered = q
+    ? all.filter((tx) => {
+        const p = RocketMoney.parseIsoDate(tx.date);
+        const md = p ? `${p.month}/${p.day}` : '';
+        const pretty = rmFormatShortDate(tx.date).toLowerCase();
+        const amt = RocketMoney.formatAmount(tx.amount).toLowerCase();
+        return tx.name.toLowerCase().includes(q)
+          || tx.date.includes(q)
+          || md.includes(q)
+          || pretty.includes(q)
+          || amt.includes(q);
+      })
+    : all;
+
+  if (!filtered.length) {
+    const empty = document.createElement('div');
+    empty.className = 'rm-empty';
+    empty.textContent = `No charges match "${q}". Try scrolling older charges in Rocket Money Transactions and clicking Sync again.`;
+    listEl.appendChild(empty);
+    return;
+  }
+
+  const trackedSlugs = new Set((rmState.subscriptions || []).filter((s) => !s.hidden).map((s) => RocketMoney.slugify(RocketMoney.effectiveSub(s).displayName)));
+
+  for (const tx of filtered.slice(0, 120)) {
+    const row = document.createElement('div');
+    row.className = 'rm-row';
+    row.appendChild(makeRmAvatar({ name: tx.name, displayName: tx.name, iconDataUrl: tx.iconDataUrl, color: RocketMoney.colorForName(tx.name) }));
+
+    const meta = document.createElement('div');
+    meta.className = 'rm-row-meta';
+    const nameEl = document.createElement('div');
+    nameEl.className = 'rm-row-name';
+    nameEl.textContent = tx.name;
+    if (trackedSlugs.has(RocketMoney.slugify(tx.name))) {
+      const b = document.createElement('span');
+      b.className = 'rm-badge';
+      b.textContent = 'On calendar';
+      nameEl.appendChild(b);
+    }
+    const subEl = document.createElement('div');
+    subEl.className = 'rm-row-sub';
+    subEl.textContent = `${rmFormatShortDate(tx.date)}${tx.category ? ' · ' + tx.category : ''}`;
+    meta.appendChild(nameEl);
+    meta.appendChild(subEl);
+    row.appendChild(meta);
+
+    const amt = document.createElement('div');
+    amt.className = 'rm-row-amt';
+    amt.textContent = RocketMoney.formatAmount(tx.amount);
+    row.appendChild(amt);
+
+    const acts = document.createElement('div');
+    acts.className = 'rm-row-actions';
+    const addBtn = document.createElement('button');
+    addBtn.type = 'button';
+    addBtn.className = 'primary';
+    addBtn.textContent = '+ Add…';
+    addBtn.title = 'Add this charge to your Ozy calendar as recurring, one-time, or a trial';
+    addBtn.addEventListener('click', () => openRmForm({ charge: tx }));
+    acts.appendChild(addBtn);
+    row.appendChild(acts);
+    listEl.appendChild(row);
+  }
+}
+
+function renderRmDialogList() {
+  const dot = document.getElementById('rm-status-dot');
+  const main = document.getElementById('rm-status-main');
+  const subTxt = document.getElementById('rm-status-sub');
+  const syncBtn = document.getElementById('rm-sync-btn');
+  const refBtn = document.getElementById('rm-refresh-btn');
+  const discBtn = document.getElementById('rm-disconnect-btn');
+  const countEl = document.getElementById('rm-count');
+  const txCountEl = document.getElementById('rm-tx-count');
+  const listEl = document.getElementById('rm-list');
+  if (!listEl) return;
+
+  if (dot) dot.classList.toggle('connected', !!rmState.connected);
+  if (main) main.textContent = rmState.connected ? 'Connected to Rocket Money' : 'Not connected';
+  if (subTxt) {
+    subTxt.textContent = rmState.lastSyncedAt
+      ? `Last synced ${rmFormatSyncedTime(rmState.lastSyncedAt)}`
+      : 'Sign in to Rocket Money to pull recurring subscriptions, charges, and merchant logos.';
+  }
+  if (syncBtn) syncBtn.textContent = rmState.connected ? 'Open Rocket Money…' : 'Sync Rocket Money…';
+  if (refBtn) refBtn.hidden = !rmState.connected;
+  if (discBtn) discBtn.hidden = !rmState.connected;
+  if (txCountEl) txCountEl.textContent = String((rmState.transactions || []).length);
+  if (rmActiveTab === 'txs') renderRmTxList();
+
+  const subs = rmState.subscriptions || [];
+  if (countEl) countEl.textContent = String(subs.length);
+  listEl.innerHTML = '';
+
+  if (!subs.length) {
+    const empty = document.createElement('div');
+    empty.className = 'rm-empty';
+    empty.textContent = 'No subscriptions yet. Click "Sync Rocket Money…", switch to "Rocket Money Charges", or click "+ Add manual".';
+    listEl.appendChild(empty);
+    return;
+  }
+
+  const sorted = subs.slice().sort((a, b) => {
+    if (a.hidden !== b.hidden) return a.hidden ? 1 : -1;
+    const ea = RocketMoney.effectiveSub(a), eb = RocketMoney.effectiveSub(b);
+    return ea.displayDay - eb.displayDay || ea.displayName.localeCompare(eb.displayName);
+  });
+
+  for (const s of sorted) {
+    const eff = RocketMoney.effectiveSub(s);
+    const row = document.createElement('div');
+    row.className = 'rm-row' + (s.hidden ? ' is-hidden' : '');
+    row.appendChild(makeRmAvatar(eff));
+
+    const meta = document.createElement('div');
+    meta.className = 'rm-row-meta';
+    const nameEl = document.createElement('div');
+    nameEl.className = 'rm-row-name';
+    nameEl.textContent = eff.displayName;
+    const badge = document.createElement('span');
+    badge.className = 'rm-badge' + (s.source === 'manual' ? ' manual' : '');
+    badge.textContent = s.source === 'manual' ? 'Ozy' : 'Rocket Money';
+    nameEl.appendChild(badge);
+    if (s.isTrial) {
+      const tb = document.createElement('span');
+      tb.className = 'rm-badge trial';
+      tb.textContent = s.endDate ? `Trial · ${rmFormatShortDate(s.endDate)}` : 'Trial';
+      nameEl.appendChild(tb);
+    }
+    const infoEl = document.createElement('div');
+    infoEl.className = 'rm-row-sub';
+    const endTxt = !s.isTrial && s.endDate ? ` · Ends ${rmFormatShortDate(s.endDate)}` : '';
+    infoEl.textContent = `${RocketMoney.cadenceLabel(eff.displayCadence)} · Day ${eff.displayDay}${endTxt}${s.hidden ? ' · Hidden' : ''}`;
+    meta.appendChild(nameEl);
+    meta.appendChild(infoEl);
+    row.appendChild(meta);
+
+    const amt = document.createElement('div');
+    amt.className = 'rm-row-amt';
+    amt.textContent = RocketMoney.formatAmount(eff.displayAmount);
+    row.appendChild(amt);
+
+    const acts = document.createElement('div');
+    acts.className = 'rm-row-actions';
+    const editBtn = document.createElement('button');
+    editBtn.type = 'button';
+    editBtn.textContent = 'Edit';
+    editBtn.addEventListener('click', () => openRmForm({ sub: s }));
+    const toggleBtn = document.createElement('button');
+    toggleBtn.type = 'button';
+    toggleBtn.textContent = s.source === 'manual' ? 'Delete' : (s.hidden ? 'Show' : 'Hide');
+    toggleBtn.addEventListener('click', () => rmToggleOrDeleteSub(s.id));
+    acts.appendChild(editBtn);
+    acts.appendChild(toggleBtn);
+    row.appendChild(acts);
+    listEl.appendChild(row);
+  }
+}
+
+function openRmDialog({ editId = null, addForDate = '', tab = 'subs' } = {}) {
+  const dlg = document.getElementById('rm-dialog');
+  if (!dlg) return;
+  closeRmDayPopover();
+  const form = document.getElementById('rm-form');
+  if (form) form.hidden = true;
+  renderRmDialogList();
+  setRmDialogTab(tab);
+  dlg.hidden = false;
+  if (editId) {
+    const found = rmState.subscriptions.find((s) => s.id === editId);
+    if (found) openRmForm({ sub: found });
+  } else if (addForDate) {
+    openRmForm({ defaultDate: addForDate });
+  }
+}
+
+(() => {
+  if (window.api && window.api.rmGetData) {
+    window.api.rmGetData().then(applyRmData).catch(() => {});
+  }
+  if (window.api && window.api.onRmUpdate) {
+    window.api.onRmUpdate((data) => {
+      const prevSync = rmState.lastSyncedAt;
+      applyRmData(data);
+      if (data && data.lastSyncedAt && data.lastSyncedAt !== prevSync) {
+        const n = (rmState.subscriptions || []).filter((s) => !s.hidden).length;
+        setStatus(`Rocket Money synced (${n} subscription${n === 1 ? '' : 's'})`, 4000);
+      }
+    });
+  }
+
+  const pop = document.getElementById('rm-day-popover');
+  if (pop) {
+    document.getElementById('rm-pop-close').addEventListener('click', closeRmDayPopover);
+    document.getElementById('rm-pop-manage').addEventListener('click', () => openRmDialog());
+    document.getElementById('rm-pop-add').addEventListener('click', () => {
+      const ctx = rmPopoverCtx;
+      const iso = ctx ? RocketMoney.formatIsoDate(ctx.year, ctx.month, ctx.day) : '';
+      openRmDialog({ addForDate: iso });
+    });
+    document.addEventListener('pointerdown', (e) => {
+      if (pop.hidden) return;
+      if (e.target.closest('#rm-day-popover, .cal-sub-icon, .cal-sub-more')) return;
+      closeRmDayPopover();
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && !pop.hidden) closeRmDayPopover();
+    });
+  }
+
+  const dlg = document.getElementById('rm-dialog');
+  if (dlg) {
+    const close = () => { dlg.hidden = true; document.getElementById('rm-form').hidden = true; };
+    document.getElementById('rm-close').addEventListener('click', close);
+    dlg.addEventListener('click', (e) => { if (e.target === dlg) close(); });
+    dlg.addEventListener('keydown', (e) => { if (e.key === 'Escape') { e.stopPropagation(); close(); } });
+
+    document.getElementById('rm-sync-btn').addEventListener('click', () => triggerRmSync({ quick: false, page: 'recurring' }));
+    document.getElementById('rm-refresh-btn').addEventListener('click', () => triggerRmSync({ quick: true, page: 'recurring' }));
+    document.getElementById('rm-disconnect-btn').addEventListener('click', async () => {
+      if (!window.api || !window.api.rmDisconnect) return;
+      const res = await window.api.rmDisconnect({ clearSynced: false });
+      if (res && res.data) applyRmData(res.data);
+    });
+
+    document.getElementById('rm-tab-subs').addEventListener('click', () => setRmDialogTab('subs'));
+    document.getElementById('rm-tab-txs').addEventListener('click', () => setRmDialogTab('txs'));
+    document.getElementById('rm-tx-search').addEventListener('input', renderRmTxList);
+    document.getElementById('rm-sync-tx-btn').addEventListener('click', () => triggerRmSync({ quick: false, page: 'transactions' }));
+    document.getElementById('rm-f-trial').addEventListener('change', (e) => {
+      const endWrap = document.getElementById('rm-f-end-wrap');
+      if (endWrap) endWrap.hidden = !e.target.checked;
+      const endInput = document.getElementById('rm-f-end-date');
+      if (e.target.checked && endInput && !endInput.value) {
+        const start = RocketMoney.parseIsoDate(document.getElementById('rm-f-date').value);
+        if (start) {
+          const nextM = Calendar.stepMonth(start.year, start.month, 1);
+          endInput.value = RocketMoney.formatIsoDate(nextM.year, nextM.month, Math.min(start.day, RocketMoney.daysInMonth(nextM.year, nextM.month)));
+        }
+      }
+    });
+
+    document.getElementById('rm-new-btn').addEventListener('click', () => openRmForm({}));
+    document.getElementById('rm-f-name').addEventListener('input', renderRmFormPreview);
+    document.getElementById('rm-f-cancel').addEventListener('click', () => { document.getElementById('rm-form').hidden = true; });
+    document.getElementById('rm-f-clear-icon').addEventListener('click', () => {
+      rmFormIconDataUrl = '';
+      rmFormIconUrl = '';
+      document.getElementById('rm-f-icon-url').value = '';
+      renderRmFormPreview();
+    });
+    document.getElementById('rm-f-pick-icon').addEventListener('click', async () => {
+      if (!window.api || !window.api.rmPickIcon) return;
+      const res = await window.api.rmPickIcon();
+      if (res && res.ok && res.iconDataUrl) {
+        rmFormIconDataUrl = res.iconDataUrl;
+        renderRmFormPreview();
+      }
+    });
+    document.getElementById('rm-f-fetch-icon').addEventListener('click', async () => {
+      if (!window.api || !window.api.rmFetchIcon) return;
+      let raw = document.getElementById('rm-f-icon-url').value.trim();
+      if (!raw) return;
+      if (!/^https?:\/\//i.test(raw)) raw = 'https://' + raw;
+      const btn = document.getElementById('rm-f-fetch-icon');
+      btn.disabled = true;
+      btn.textContent = 'Fetching…';
+      try {
+        const res = await window.api.rmFetchIcon(raw);
+        if (res && res.ok && res.iconDataUrl) {
+          rmFormIconDataUrl = res.iconDataUrl;
+          rmFormIconUrl = raw;
+          renderRmFormPreview();
+        }
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Fetch icon';
+      }
+    });
+    document.getElementById('rm-f-reset').addEventListener('click', async () => {
+      if (!rmEditingId) return;
+      const cur = rmState.subscriptions.slice();
+      const idx = cur.findIndex((s) => s.id === rmEditingId);
+      if (idx >= 0) {
+        cur[idx] = { ...cur[idx], customName: '', customAmount: null, customDayOfMonth: null, customCadence: '', hidden: false };
+        await rmSaveList(cur);
+        document.getElementById('rm-form').hidden = true;
+      }
+    });
+
+    document.getElementById('rm-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const name = document.getElementById('rm-f-name').value.trim();
+      if (!name) return;
+      const amtRaw = document.getElementById('rm-f-amount').value.trim();
+      const amount = amtRaw === '' ? null : RocketMoney.parseAmount(amtRaw);
+      const cadence = document.getElementById('rm-f-cadence').value || 'monthly';
+      const dateStr = document.getElementById('rm-f-date').value;
+      const parsedDate = RocketMoney.parseIsoDate(dateStr);
+      const dayOfMonth = parsedDate ? parsedDate.day : 1;
+      const isTrial = !!document.getElementById('rm-f-trial').checked;
+      const endDate = isTrial ? (document.getElementById('rm-f-end-date').value || '') : '';
+
+      const cur = rmState.subscriptions.slice();
+      if (rmEditingId) {
+        const idx = cur.findIndex((s) => s.id === rmEditingId);
+        if (idx >= 0) {
+          const prev = cur[idx];
+          if (prev.source === 'rocketmoney') {
+            cur[idx] = {
+              ...prev,
+              customName: name !== prev.name ? name : '',
+              customAmount: amount !== prev.amount ? amount : null,
+              customCadence: cadence !== prev.cadence ? cadence : '',
+              customDayOfMonth: dayOfMonth !== prev.dayOfMonth ? dayOfMonth : null,
+              isTrial,
+              endDate,
+              iconDataUrl: rmFormIconDataUrl,
+              iconUrl: rmFormIconUrl || prev.iconUrl,
+            };
+          } else {
+            cur[idx] = RocketMoney.normalizeSub({
+              ...prev,
+              name,
+              amount,
+              cadence,
+              dayOfMonth,
+              anchorDate: dateStr || prev.anchorDate,
+              isTrial,
+              endDate,
+              iconDataUrl: rmFormIconDataUrl,
+              iconUrl: rmFormIconUrl,
+            });
+          }
+        }
+      } else {
+        const created = RocketMoney.normalizeSub({
+          id: `manual-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+          source: 'manual',
+          name,
+          amount,
+          cadence,
+          dayOfMonth,
+          anchorDate: dateStr || RocketMoney.formatIsoDate(new Date().getFullYear(), new Date().getMonth() + 1, dayOfMonth),
+          isTrial,
+          endDate,
+          iconDataUrl: rmFormIconDataUrl,
+          iconUrl: rmFormIconUrl,
+        });
+        if (created) cur.push(created);
+      }
+
+      await rmSaveList(cur);
+      document.getElementById('rm-form').hidden = true;
+      setRmDialogTab('subs');
     });
   }
 })();
@@ -6951,6 +8197,9 @@ function openCalendarDialog() {
 // Pictures and videos (Ctrl+Shift+F, the rail's picture-search button): the tiles by name, as
 // thumbnails; a click flies to one (the board) or scrolls to it (the gallery).
 const FEATURE_EXTRA = [
+  ['Sync Rocket Money', 'Connect Rocket Money and populate circular subscription icons on calendars', '', () => triggerRmSync({ quick: false }), 'calendar'],
+  ['Add from Rocket Money charges', 'Search recent Rocket Money charges and mark any as recurring, one-time, or trial', '', () => openRmDialog({ tab: 'txs' }), 'calendar'],
+  ['Manage subscriptions', 'Add, edit, or hide Rocket Money & manual calendar subscriptions', '', () => openRmDialog(), 'calendar'],
   ['Find words on the board', 'In notes, text, frame titles and file names; Enter goes to the next', 'Ctrl+F', () => openFind(), 'search'],
   ['Search pictures and videos', 'By their names, as thumbnails', 'Ctrl+Shift+F', () => openMediaSearch(), 'photosearch'],
   ['Overview map', 'The small map of the whole board, bottom right', 'M', () => setMiniMap(!miniOn), 'map'],
@@ -10651,7 +11900,19 @@ window.addEventListener('keydown', (e) => {
     const target = selectedLines().length ? null : hoveredTile && hoveredTile.type === 'line' ? hoveredTile : null;
     if (selectedLines().length || target) { e.preventDefault(); stepLines(e.key === ']' ? 1 : -1, target); return; }
   }
-  if ((e.key === 'Delete' || e.key === 'Backspace') && !ctrl && isBoard() && !IS_VIEW && selectedLines().length) { e.preventDefault(); removeLines(null); return; }
+  if ((e.key === 'Delete' || e.key === 'Backspace') && !ctrl && isBoard() && !IS_VIEW) {
+    const delLines = selectedLines();
+    const delCals = [...selection].filter((t) => t.calendar && !t.locked && tiles.includes(t));
+    if (delLines.length || delCals.length) {
+      e.preventDefault();
+      if (delLines.length) removeLines(null);
+      if (delCals.length) {
+        for (const c of delCals) removeTile(c);
+        setStatus(delCals.length === 1 ? 'Calendar removed' : `${delCals.length} calendars removed`, 2500);
+      }
+      return;
+    }
+  }
   if (key === 'd' && !ctrl && !e.shiftKey && isBoard() && !IS_VIEW) { e.preventDefault(); setLineTool(!lineTool); return; }
   if (key === 'n' && !ctrl && !e.shiftKey && isBoard() && !IS_VIEW) { e.preventDefault(); addShapeAt('note', placePoint()); return; }
   if (key === 'p' && !ctrl && isBoard() && !IS_VIEW) { e.preventDefault(); const k = e.shiftKey ? 'highlighter' : 'pen'; setPenTool(penTool === k ? null : k); return; }
@@ -10800,7 +12061,8 @@ window.addEventListener('drop', async (e) => {
 window.api.onOpenSession((p) => openSession(p));
 
 updateChrome();
-setMode('gallery');
+// setMode('gallery'); // (before 2026-12-02: open straight onto the infinite whiteboard by default)
+setMode('board');
 layout.rowHeight = 240; // the size new gallery tiles start at
 // setLinked(true); // (before 2026-11-19)
 setLinked(false); // until the settings are in (applySettingsToUi)

@@ -8,7 +8,7 @@
 // seconds. More threads; must be set before the pool is first used.
 if (!process.env.UV_THREADPOOL_SIZE) process.env.UV_THREADPOOL_SIZE = '16';
 
-const { app, BrowserWindow, ipcMain, dialog, protocol, session } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, protocol, session, nativeImage } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const { Readable } = require('stream');
@@ -299,6 +299,7 @@ function createWindow() {
   win.on('closed', () => {
     win = null;
     for (const v of views.values()) if (!v.isDestroyed()) v.close();
+    if (typeof rmWin !== 'undefined' && rmWin && !rmWin.isDestroyed()) rmWin.close();
   });
 }
 
@@ -1596,3 +1597,635 @@ ipcMain.handle('update-ytdlp', () => new Promise((resolve) => {
   } catch (e) { return resolve({ ok: false, output: 'Could not copy yt-dlp: ' + e.message }); }
   execFile(userYtdlp(), ['-U'], { windowsHide: true, timeout: 120000 }, (err, stdout, stderr) => resolve({ ok: !err, output: (String(stdout) + String(stderr)).trim().split('\n').slice(-3).join('\n') }));
 }));
+
+// ---- Rocket Money calendar subscriptions sync (isolated session) ----
+const RocketMoney = require('./lib/rocketmoney');
+const RM_PARTITION = 'persist:rocketmoney';
+const RM_RECURRING_URL = 'https://app.rocketmoney.com/recurring';
+const RM_TRANSACTIONS_URL = 'https://app.rocketmoney.com/transactions';
+const rmStorePath = () => path.join(app.getPath('userData'), 'rocketmoney-subs.json');
+const rmSession = () => session.fromPartition(RM_PARTITION);
+
+let rmWin = null;
+let rmCapturedPayloads = [];
+let rmPendingReqs = new Map();
+let rmAutoSyncTimer = null;
+let rmSilentMode = false;
+
+function rmReadStore() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(rmStorePath(), 'utf8'));
+    const norm = RocketMoney.normalizeStore(raw);
+    if ((Number(raw && raw.version) || 1) < norm.version) {
+      rmWriteStore(norm);
+    }
+    return norm;
+  } catch {
+    return RocketMoney.normalizeStore({});
+  }
+}
+
+function rmWriteStore(store) {
+  const clean = RocketMoney.normalizeStore(store);
+  try {
+    fs.mkdirSync(path.dirname(rmStorePath()), { recursive: true });
+    fs.writeFileSync(rmStorePath(), JSON.stringify(clean, null, 2));
+  } catch (e) {
+    log('warn', 'rocketmoney store write failed', { err: String(e && e.message || e) });
+  }
+  return clean;
+}
+
+async function rmHasSessionCookies() {
+  try {
+    const cookies = await rmSession().cookies.get({});
+    return cookies.some((c) => /rocketmoney\.com|truebill\.com/i.test(c.domain || ''));
+  } catch {
+    return false;
+  }
+}
+
+async function rmBroadcast() {
+  const store = rmReadStore();
+  const connected = await rmHasSessionCookies();
+  const payload = { ...store, connected };
+  for (const w of ozyWindows()) {
+    try { w.webContents.send('rm-update', payload); } catch {}
+  }
+  return payload;
+}
+
+function sniffImageMime(buf, headerType) {
+  if (/^image\/[a-z0-9.+-]+$/.test(headerType)) {
+    return headerType === 'image/vnd.microsoft.icon' ? 'image/x-icon' : headerType;
+  }
+  if (!buf || buf.length < 4) return '';
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'image/png';
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
+  if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38) return 'image/gif';
+  if (buf.length >= 12 && buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP') return 'image/webp';
+  if (buf[0] === 0x00 && buf[1] === 0x00 && buf[2] === 0x01 && buf[3] === 0x00) return 'image/x-icon';
+  const head = buf.subarray(0, 256).toString('utf8').trimStart();
+  if (head.startsWith('<svg') || (head.startsWith('<?xml') && head.includes('<svg'))) return 'image/svg+xml';
+  return '';
+}
+
+async function rmFetchIconDataUrl(url) {
+  if (!url || !/^https?:\/\//i.test(url)) return '';
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 8000);
+  try {
+    const res = await rmSession().fetch(url, {
+      signal: ctl.signal,
+      redirect: 'follow',
+      headers: { Accept: 'image/*,*/*;q=0.8' },
+    });
+    if (!res.ok) return '';
+    const headerType = (res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+    const buf = await readCapped(res, 2 * 1024 * 1024 + 1);
+    if (!buf.length || buf.length > 2 * 1024 * 1024) return '';
+    const mime = sniffImageMime(buf, headerType);
+    if (!mime) return '';
+    // Keep small SVG/ICO/PNG as-is; resize larger raster merchant logos cleanly to 96x96 PNG
+    if (mime !== 'image/svg+xml' && buf.length > 24 * 1024) {
+      try {
+        const img = nativeImage.createFromBuffer(buf);
+        if (!img.isEmpty()) {
+          const sz = img.getSize();
+          const resized = (sz.width > 96 || sz.height > 96)
+            ? img.resize({ width: 96, height: 96, quality: 'good' })
+            : img;
+          const png = resized.toPNG();
+          if (png && png.length && png.length <= 150 * 1024) {
+            return `data:image/png;base64,${png.toString('base64')}`;
+          }
+        }
+      } catch {}
+    }
+    if (buf.length > 150 * 1024) return '';
+    return `data:${mime};base64,${buf.toString('base64')}`;
+  } catch {
+    return '';
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Scrapes visible recurring / calendar items from the rendered Rocket Money page as a fallback
+// and icon enrichment layer alongside passive network JSON capture.
+const RM_DOM_SCRAPE_JS = `(() => {
+  const items = [];
+  const seen = new Set();
+  const monthNames = ['january','february','march','april','may','june','july','august','september','october','november','december'];
+  const shortMonths = ['jan','feb','mar','apr','may','jun','jul','aug','sep','oct','nov','dec'];
+  const bodyText = (document.body && document.body.innerText) || '';
+  const headMatch = bodyText.match(/\\b(January|February|March|April|May|June|July|August|September|October|November|December)\\s+(20\\d{2})\\b/i)
+    || bodyText.match(/\\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)\\.?\\s+(20\\d{2})\\b/i);
+  let pageMonth = new Date().getMonth() + 1;
+  let pageYear = new Date().getFullYear();
+  if (headMatch) {
+    const ml = headMatch[1].toLowerCase().replace(/\\.$/, '');
+    const idx = monthNames.indexOf(ml);
+    const sidx = shortMonths.indexOf(ml.slice(0, 3));
+    pageMonth = idx >= 0 ? idx + 1 : (sidx >= 0 ? sidx + 1 : pageMonth);
+    pageYear = Number(headMatch[2]) || pageYear;
+  }
+
+  function cleanImgSrc(el) {
+    if (!el) return '';
+    const src = el.currentSrc || el.getAttribute('src') || '';
+    if (/^https?:\\/\\//i.test(src) || /^data:image\\//i.test(src)) return src;
+    return '';
+  }
+
+  function cleanName(s) {
+    return String(s || '').replace(/\\s+(?:logo|icon|avatar|brandmark|emblem)$/i, '').replace(/\\s+/g, ' ').trim();
+  }
+
+  function pad2(n) { return String(n).padStart(2, '0'); }
+
+  function findDateInText(txt) {
+    if (!txt) return { date: '', day: null };
+    // Full or short month + day: "Dec 15", "December 15, 2026", "Thu, Dec 15"
+    let m = txt.match(/\\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?(?:,?\\s+(20\\d{2}))?\\b/i);
+    if (m) return { date: m[0], day: Number(m[1]) };
+    // Numeric M/D or M/D/YYYY
+    m = txt.match(/\\b(\\d{1,2})\\/(\\d{1,2})(?:\\/(20\\d{2}|\\d{2}))?\\b/);
+    if (m && Number(m[1]) >= 1 && Number(m[1]) <= 12 && Number(m[2]) >= 1 && Number(m[2]) <= 31) {
+      return { date: m[0], day: Number(m[2]) };
+    }
+    // Relative labels on Upcoming tab: "Today", "Tomorrow", "In 5 days", "In 2 weeks"
+    m = txt.match(/\\b(?:Due\\s+)?(?:Today|Tomorrow|In\\s+\\d{1,3}\\s+days?|In\\s+\\d{1,2}\\s+weeks?)\\b/i);
+    if (m) return { date: m[0], day: null };
+    // Ordinal day-of-month: "on the 15th", "every 15th", "15th of"
+    m = txt.match(/\\b(?:on\\s+the\\s+|every\\s+|monthly\\s+on\\s+the\\s+)?(\\d{1,2})(?:st|nd|rd|th)\\b/i);
+    if (m && Number(m[1]) >= 1 && Number(m[1]) <= 31) {
+      return { date: '', day: Number(m[1]) };
+    }
+    return { date: '', day: null };
+  }
+
+  function findDayFromCalendarCell(el) {
+    let cur = el.parentElement;
+    for (let depth = 0; depth < 8 && cur && cur !== document.body; depth++) {
+      // Explicit data-date / aria-label on calendar cell
+      const attrDate = cur.getAttribute('data-date') || cur.getAttribute('data-day') || cur.getAttribute('aria-label') || '';
+      if (attrDate) {
+        if (/^\\d{4}-\\d{2}-\\d{2}$/.test(attrDate.trim())) return { date: attrDate.trim(), day: Number(attrDate.trim().slice(8, 10)) };
+        const parsedAttr = findDateInText(attrDate);
+        if (parsedAttr.date || parsedAttr.day) return parsedAttr;
+      }
+      const rect = cur.getBoundingClientRect();
+      // Calendar day cell heuristic: bounded box whose standalone number lines contain exactly ONE day 1..31
+      if (rect.width >= 36 && rect.width <= 360 && rect.height >= 36 && rect.height <= 360) {
+        const lines = (cur.innerText || '').split(/\\n+/).map((x) => x.trim()).filter(Boolean);
+        const dayNums = lines.filter((l) => /^([1-9]|[12]\\d|3[01])$/.test(l)).map(Number);
+        if (dayNums.length === 1) {
+          const d = dayNums[0];
+          return { date: pageYear + '-' + pad2(pageMonth) + '-' + pad2(d), day: d };
+        }
+      }
+      cur = cur.parentElement;
+    }
+    return { date: '', day: null };
+  }
+
+  function findDateFromRowOrSection(el) {
+    // Walk up through the row container looking for inline dates
+    let rowEl = null;
+    let cur = el.parentElement;
+    for (let depth = 0; depth < 7 && cur && cur !== document.body; depth++) {
+      const txt = (cur.innerText || '').trim();
+      if (txt.length > 0 && txt.length <= 360) {
+        const hit = findDateInText(txt);
+        if (hit.date || hit.day) return { ...hit, rowText: txt };
+        if (/\\$\\s*\\d/.test(txt) && !rowEl) rowEl = cur;
+      }
+      cur = cur.parentElement;
+    }
+    // If the row itself had no date, check preceding siblings of the row / section wrapper for a date group header
+    let probe = rowEl || el.parentElement;
+    for (let up = 0; up < 4 && probe && probe !== document.body; up++) {
+      let sib = probe.previousElementSibling;
+      for (let steps = 0; steps < 6 && sib; steps++) {
+        const st = (sib.innerText || '').trim();
+        if (st.length > 0 && st.length <= 120) {
+          const hit = findDateInText(st);
+          if (hit.date || hit.day) return { ...hit, rowText: rowEl ? rowEl.innerText : '' };
+        }
+        sib = sib.previousElementSibling;
+      }
+      probe = probe.parentElement;
+    }
+    return { date: '', day: null, rowText: rowEl ? rowEl.innerText : '' };
+  }
+
+  function addItem(raw) {
+    const name = cleanName(raw.name);
+    if (!name || name.length < 2 || name.length > 80) return;
+    if (!raw.date && !raw.day) return;
+    const key = name.toLowerCase() + '|' + (raw.date || raw.day || '');
+    if (seen.has(key)) return;
+    seen.add(key);
+    items.push({ ...raw, name });
+  }
+
+  const allImgs = Array.from(document.querySelectorAll('img')).filter((img) => {
+    const rect = img.getBoundingClientRect();
+    if (rect.width < 14 || rect.height < 14 || rect.width > 120 || rect.height > 120) return false;
+    return !!cleanImgSrc(img);
+  });
+
+  // Prefer Rocket Money merchant logos (logos.rocketmoney.com) and skip payment account/bank icons (e.g. cloudfront bank badges)
+  const hasRmLogos = allImgs.some((img) => /logos\\.rocketmoney\\.com/i.test(cleanImgSrc(img)));
+  const candidateImgs = hasRmLogos
+    ? allImgs.filter((img) => /logos\\.rocketmoney\\.com/i.test(cleanImgSrc(img)))
+    : allImgs.filter((img) => !/cloudfront\\.net/i.test(cleanImgSrc(img)));
+
+  for (const img of candidateImgs) {
+    const src = cleanImgSrc(img);
+    const alt = cleanName(img.getAttribute('alt') || img.getAttribute('title') || '');
+
+    // 1) Try calendar cell first, then list row / section header
+    const calHit = findDayFromCalendarCell(img);
+    const rowHit = (calHit.date || calHit.day) ? { ...calHit, rowText: '' } : findDateFromRowOrSection(img);
+    const dateInfo = (calHit.date || calHit.day) ? calHit : rowHit;
+    if (!dateInfo.date && !dateInfo.day) continue;
+
+    let cardText = rowHit.rowText || '';
+    if (!cardText) {
+      let c = img.parentElement;
+      for (let d = 0; d < 5 && c && c !== document.body; d++) {
+        const t = (c.innerText || '').trim();
+        if (t.length >= 2 && t.length <= 260) cardText = t;
+        if (/\\$\\s*\\d/.test(t)) break;
+        c = c.parentElement;
+      }
+    }
+
+    const amtMatch = cardText.match(/\\$\\s*\\d+(?:,\\d{3})*(?:\\.\\d{1,2})?/);
+    const cadMatch = cardText.match(/\\b(weekly|bi-?weekly|every 2 weeks|quarterly|yearly|annual(?:ly)?|monthly)\\b/i);
+    let name = alt;
+    if (!name || /^(logo|icon|avatar|merchant|image|bill)$/i.test(name)) {
+      const lines = cardText.split(/\\n+/).map((s) => s.trim()).filter(Boolean);
+      name = cleanName(lines.find((l) => !/^\\$?\\d/.test(l) && !/^(monthly|weekly|yearly|due|paid|upcoming|today|tomorrow|in \\d)/i.test(l)) || '');
+    }
+    if (!name) continue;
+
+    addItem({
+      name,
+      amount: amtMatch ? amtMatch[0] : null,
+      cadence: cadMatch ? cadMatch[1] : undefined,
+      date: dateInfo.date || '',
+      day: dateInfo.day || undefined,
+      iconUrl: /^https?:\\/\\//i.test(src) ? src : '',
+      iconDataUrl: /^data:image\\//i.test(src) ? src : '',
+    });
+  }
+
+  // Also grab Next.js hydration payload if present on window
+  let hydrated = null;
+  try {
+    if (window.__NEXT_DATA__ && typeof window.__NEXT_DATA__ === 'object') hydrated = window.__NEXT_DATA__;
+  } catch {}
+  return { items, hydrated };
+})()`;
+
+function rmUpdateHud(status) {
+  if (!rmWin || rmWin.isDestroyed()) return;
+  try { rmWin.webContents.send('rm-hud-status', status); } catch {}
+}
+
+function rmAttachNetworkCapture(targetWin) {
+  const wc = targetWin.webContents;
+  try {
+    if (!wc.debugger.isAttached()) wc.debugger.attach('1.3');
+  } catch (e) {
+    log('warn', 'rocketmoney debugger attach failed', { err: String(e && e.message || e) });
+    return;
+  }
+  const enableNet = () => {
+    if (targetWin.isDestroyed()) return;
+    try {
+      if (!wc.debugger.isAttached()) wc.debugger.attach('1.3');
+      wc.debugger.sendCommand('Network.enable', {
+        maxTotalBufferSize: 50 * 1024 * 1024,
+        maxResourceBufferSize: 10 * 1024 * 1024,
+      }).catch(() => {});
+    } catch {}
+  };
+  enableNet();
+  wc.on('did-start-navigation', (_e, _url, isInPlace, isMainFrame) => {
+    if (isMainFrame && !isInPlace) enableNet();
+  });
+  wc.debugger.on('message', async (_event, method, params) => {
+    if (method === 'Network.responseReceived') {
+      const url = params && params.response && params.response.url || '';
+      const mime = String(params && params.response && params.response.mimeType || '').toLowerCase();
+      const status = params && params.response && params.response.status || 0;
+      const isRmHost = /rocketmoney\.com|truebill\.com/i.test(url);
+      const looksJson = /json|graphql/i.test(mime) || /\/graphql|\/api\/|recurring|subscrip|bill|calendar/i.test(url);
+      if (status >= 200 && status < 300 && isRmHost && looksJson) {
+        rmPendingReqs.set(params.requestId, url);
+      }
+      return;
+    }
+    if (method === 'Network.loadingFinished' && rmPendingReqs.has(params.requestId)) {
+      const url = rmPendingReqs.get(params.requestId);
+      rmPendingReqs.delete(params.requestId);
+      if (targetWin.isDestroyed()) return;
+      try {
+        const res = await wc.debugger.sendCommand('Network.getResponseBody', { requestId: params.requestId });
+        if (!res || !res.body) return;
+        const text = res.base64Encoded ? Buffer.from(res.body, 'base64').toString('utf8') : res.body;
+        if (!text || text.length > 6 * 1024 * 1024) return;
+        const trimmed = text.trim();
+        if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return;
+        const parsed = JSON.parse(trimmed);
+        rmCapturedPayloads.push({ url, body: parsed });
+        if (rmCapturedPayloads.length > 80) rmCapturedPayloads.shift();
+
+        const detected = RocketMoney.extractFromJsonPayloads(rmCapturedPayloads);
+        const detectedTxs = RocketMoney.extractTransactionsFromJsonPayloads(rmCapturedPayloads);
+        if (detected.length > 0 || detectedTxs.length > 0) {
+          const bits = [];
+          if (detected.length > 0) bits.push(`${detected.length} subscription${detected.length === 1 ? '' : 's'}`);
+          if (detectedTxs.length > 0) bits.push(`${detectedTxs.length} charge${detectedTxs.length === 1 ? '' : 's'}`);
+          rmUpdateHud({
+            count: detected.length,
+            txCount: detectedTxs.length,
+            message: `Found ${bits.join(' · ')} — click to sync`,
+          });
+          if (rmSilentMode && detected.length > 0 && !rmAutoSyncTimer) {
+            rmAutoSyncTimer = setTimeout(() => {
+              rmAutoSyncTimer = null;
+              rmCommitFromWindow({ closeAfter: true }).catch(() => {});
+            }, 1500);
+          }
+        }
+      } catch {}
+    }
+  });
+}
+
+async function rmCommitFromWindow({ closeAfter = true } = {}) {
+  let domSubs = [];
+  let domTxs = [];
+  let hydratedPayloads = [];
+  let currentUrl = '';
+  if (rmWin && !rmWin.isDestroyed()) {
+    try { currentUrl = rmWin.webContents.getURL() || ''; } catch {}
+    try {
+      const scraped = await rmWin.webContents.executeJavaScript(RM_DOM_SCRAPE_JS, true);
+      if (scraped && Array.isArray(scraped.items)) {
+        if (/\/transactions/i.test(currentUrl)) {
+          domTxs = RocketMoney.extractTransactionsFromDom(scraped.items);
+        } else {
+          domSubs = RocketMoney.extractFromDomItems(scraped.items);
+        }
+      }
+      if (scraped && scraped.hydrated) {
+        hydratedPayloads.push({ url: 'window.__NEXT_DATA__', body: scraped.hydrated });
+      }
+    } catch {}
+  }
+
+  const allPayloads = hydratedPayloads.length ? [...rmCapturedPayloads, ...hydratedPayloads] : rmCapturedPayloads;
+  const jsonSubs = RocketMoney.extractFromJsonPayloads(allPayloads);
+  const combined = RocketMoney.combineExtracted(jsonSubs, domSubs);
+
+  const jsonTxs = RocketMoney.extractTransactionsFromJsonPayloads(allPayloads);
+  const combinedTxs = RocketMoney.combineTransactions(jsonTxs, domTxs);
+
+  if (jsonSubs.length === 0 && jsonTxs.length === 0) {
+    const shapes = RocketMoney.summarizePayloadShapes(allPayloads);
+    log('info', 'rocketmoney capture diagnostics', { payloads: allPayloads.length, jsonCount: 0, domCount: domSubs.length, txDomCount: domTxs.length, shapes });
+  }
+
+  if (!combined.length && !combinedTxs.length) {
+    return {
+      ok: false,
+      count: 0,
+      txCount: 0,
+      error: 'Nothing detected yet — open Recurring or Transactions, wait for items to load, then click Sync.',
+    };
+  }
+
+  const existing = rmReadStore();
+  const prevIconByUrl = new Map();
+  for (const s of [...existing.subscriptions, ...(existing.transactions || [])]) {
+    if (s.iconUrl && s.iconDataUrl) prevIconByUrl.set(s.iconUrl, s.iconDataUrl);
+  }
+
+  // Fetch missing merchant logos for subscriptions through the authenticated Rocket Money session
+  await Promise.all(combined.map(async (sub) => {
+    if (sub.iconDataUrl || !sub.iconUrl) return;
+    if (prevIconByUrl.has(sub.iconUrl)) {
+      sub.iconDataUrl = prevIconByUrl.get(sub.iconUrl);
+      return;
+    }
+    const dataUrl = await rmFetchIconDataUrl(sub.iconUrl);
+    if (dataUrl) sub.iconDataUrl = dataUrl;
+  }));
+
+  const nowIso = new Date().toISOString();
+  let nextStore = combined.length
+    ? RocketMoney.mergeSync(existing, combined, nowIso)
+    : { ...existing, lastSyncedAt: nowIso };
+  if (combinedTxs.length) {
+    nextStore = {
+      ...nextStore,
+      transactions: RocketMoney.mergeTransactions(nextStore.transactions, combinedTxs, 300),
+    };
+  }
+  rmWriteStore(nextStore);
+  const broadcastData = await rmBroadcast();
+  log('info', 'rocketmoney synced', {
+    incoming: combined.length,
+    jsonCount: jsonSubs.length,
+    domCount: domSubs.length,
+    txCount: combinedTxs.length,
+    txJsonCount: jsonTxs.length,
+    totalSubs: nextStore.subscriptions.length,
+    totalTxs: (nextStore.transactions || []).length,
+  });
+
+  if (closeAfter && rmWin && !rmWin.isDestroyed()) {
+    const closing = rmWin;
+    setTimeout(() => { if (!closing.isDestroyed()) closing.close(); }, rmSilentMode ? 100 : 750);
+  }
+  return { ok: true, count: combined.length, txCount: combinedTxs.length, data: broadcastData };
+}
+
+async function rmOpenWindow({ silent = false, page = 'recurring' } = {}) {
+  rmSilentMode = !!silent;
+  if (rmAutoSyncTimer) { clearTimeout(rmAutoSyncTimer); rmAutoSyncTimer = null; }
+  const targetUrl = page === 'transactions' ? RM_TRANSACTIONS_URL : RM_RECURRING_URL;
+
+  if (rmWin && !rmWin.isDestroyed()) {
+    if (!silent) {
+      if (rmWin.isMinimized()) rmWin.restore();
+      rmWin.show();
+      rmWin.focus();
+    }
+    try {
+      const cur = rmWin.webContents.getURL() || '';
+      if (page === 'transactions' && !/\/transactions/i.test(cur)) rmWin.loadURL(targetUrl).catch(() => {});
+      else if (page === 'recurring' && !/\/recurring/i.test(cur)) rmWin.loadURL(targetUrl).catch(() => {});
+    } catch {}
+    return rmWin;
+  }
+
+  rmCapturedPayloads = [];
+  rmPendingReqs = new Map();
+
+  rmWin = new BrowserWindow({
+    width: 1180,
+    height: 820,
+    show: !silent,
+    title: 'Sync Rocket Money — Ozy',
+    backgroundColor: '#111318',
+    autoHideMenuBar: true,
+    webPreferences: {
+      partition: RM_PARTITION,
+      preload: path.join(__dirname, 'lib', 'rm-preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  });
+
+  rmAttachNetworkCapture(rmWin);
+
+  rmWin.webContents.on('did-fail-load', (_e, code, desc, url, isMainFrame) => {
+    if (isMainFrame && code !== -3) {
+      log('warn', 'rocketmoney load failed', { code, desc, url: String(url || '').split('?')[0] });
+    }
+  });
+
+  let revealTimer = null;
+  if (silent) {
+    // If silent refresh redirects to login or hasn't detected items in 9s, show the window so the user can sign in
+    rmWin.webContents.on('did-navigate', (_e, url) => {
+      if (rmSilentMode && /login|signin|sign-in|auth|verify|mfa/i.test(url || '')) {
+        rmSilentMode = false;
+        if (revealTimer) { clearTimeout(revealTimer); revealTimer = null; }
+        if (rmWin && !rmWin.isDestroyed()) { rmWin.show(); rmWin.focus(); }
+      }
+    });
+    revealTimer = setTimeout(() => {
+      revealTimer = null;
+      if (rmSilentMode && rmWin && !rmWin.isDestroyed()) {
+        rmSilentMode = false;
+        rmWin.show();
+        rmWin.focus();
+      }
+    }, 9000);
+  }
+
+  rmWin.on('closed', () => {
+    if (revealTimer) { clearTimeout(revealTimer); revealTimer = null; }
+    if (rmAutoSyncTimer) { clearTimeout(rmAutoSyncTimer); rmAutoSyncTimer = null; }
+    rmWin = null;
+    rmSilentMode = false;
+  });
+
+  rmWin.loadURL(targetUrl).catch(() => {});
+  return rmWin;
+}
+
+ipcMain.handle('rm-get-data', async () => {
+  const store = rmReadStore();
+  const connected = await rmHasSessionCookies();
+  // Backfill any missing icons (e.g. older S3 logos served as application/octet-stream) in the background
+  const missingIcons = store.subscriptions.filter((s) => s.iconUrl && !s.iconDataUrl);
+  if (missingIcons.length) {
+    Promise.all(missingIcons.map(async (s) => {
+      const dataUrl = await rmFetchIconDataUrl(s.iconUrl);
+      if (dataUrl) s.iconDataUrl = dataUrl;
+    })).then(() => {
+      if (missingIcons.some((s) => s.iconDataUrl)) {
+        rmWriteStore(store);
+        rmBroadcast().catch(() => {});
+      }
+    }).catch(() => {});
+  }
+  return { ...store, connected };
+});
+
+ipcMain.handle('rm-open-sync', async (_e, opts) => {
+  const page = opts && opts.page === 'transactions' ? 'transactions' : 'recurring';
+  await rmOpenWindow({ silent: false, page });
+  return { ok: true };
+});
+
+ipcMain.handle('rm-quick-refresh', async () => {
+  const connected = await rmHasSessionCookies();
+  await rmOpenWindow({ silent: connected, page: 'recurring' });
+  return { ok: true, silent: connected };
+});
+
+ipcMain.handle('rm-window-commit', async () => rmCommitFromWindow({ closeAfter: true }));
+
+ipcMain.handle('rm-save-subscriptions', async (_e, subs) => {
+  const cur = rmReadStore();
+  const list = Array.isArray(subs) ? subs.map((s) => ({ ...s })) : [];
+  // Auto-download any missing logos (e.g. when promoting a Rocket Money charge to a calendar subscription)
+  await Promise.all(list.map(async (s) => {
+    if (s && s.iconUrl && !s.iconDataUrl) {
+      const dataUrl = await rmFetchIconDataUrl(s.iconUrl);
+      if (dataUrl) s.iconDataUrl = dataUrl;
+    }
+  }));
+  const next = rmWriteStore({ ...cur, subscriptions: list });
+  const data = await rmBroadcast();
+  return { ok: true, data: data || next };
+});
+
+ipcMain.handle('rm-disconnect', async (_e, opts) => {
+  try { await rmSession().clearStorageData(); } catch {}
+  if (rmWin && !rmWin.isDestroyed()) rmWin.close();
+  if (opts && opts.clearSynced) {
+    const cur = rmReadStore();
+    const manualOnly = cur.subscriptions.filter((s) => s.source !== 'rocketmoney');
+    rmWriteStore({ version: 1, lastSyncedAt: null, subscriptions: manualOnly });
+  }
+  const data = await rmBroadcast();
+  return { ok: true, data };
+});
+
+ipcMain.handle('rm-pick-icon', async () => {
+  const r = await dialog.showOpenDialog(win || undefined, {
+    title: 'Choose subscription icon',
+    properties: ['openFile'],
+    filters: [{ name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'webp', 'svg', 'ico'] }],
+  });
+  if (r.canceled || !r.filePaths[0]) return { ok: false };
+  try {
+    const p = r.filePaths[0];
+    const buf = fs.readFileSync(p);
+    if (!buf.length || buf.length > 150 * 1024) return { ok: false, error: 'Please pick an icon under 150 KB.' };
+    const ext = path.extname(p).toLowerCase().slice(1);
+    const mime = ext === 'svg' ? 'image/svg+xml' : ext === 'jpg' || ext === 'jpeg' ? 'image/jpeg' : ext === 'webp' ? 'image/webp' : ext === 'ico' ? 'image/x-icon' : 'image/png';
+    return { ok: true, iconDataUrl: `data:${mime};base64,${buf.toString('base64')}` };
+  } catch (e) {
+    return { ok: false, error: String(e && e.message || e) };
+  }
+});
+
+ipcMain.handle('rm-fetch-icon', async (_e, rawUrl) => {
+  const url = LinkTable.cleanUrl(rawUrl);
+  if (!url) return { ok: false };
+  // Direct image URL first (with magic-byte sniffing for S3 octet-stream logos)
+  const rmDirect = await rmFetchIconDataUrl(url);
+  if (rmDirect) return { ok: true, iconDataUrl: rmDirect };
+  const direct = await linkIcon(url);
+  if (direct) return { ok: true, iconDataUrl: direct };
+  // Otherwise try website favicon
+  try {
+    const origin = new URL(url).origin;
+    const fav = await linkIcon(`${origin}/favicon.ico`);
+    if (fav) return { ok: true, iconDataUrl: fav };
+  } catch {}
+  return { ok: false };
+});
