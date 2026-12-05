@@ -18,11 +18,35 @@
         <button id="sb-add-playlist" class="tab-web" title="Add a YouTube playlist" disabled>+ Playlist</button>
         <button id="sb-close" class="sb-close" data-icon="close" title="Close Sources (`)" aria-label="Close Sources"></button>
       </div>
-      <div class="sb-tabs"><button data-tab="local" class="active">Local</button><button data-tab="web">YouTube / Twitch</button><button data-tab="fav" title="Starred videos on this board">★ Favorites<span class="fav-count"></span></button></div>
+      <div class="sb-tabs"><button data-tab="local" class="active">Local</button><button data-tab="web">YouTube / Twitch</button><button data-tab="fav" title="Starred videos on this board">★ Favorites<span class="fav-count"></span></button><button data-tab="reels" title="Instagram Reels sent from your iPhone">Reels<span class="reels-count"></span></button></div>
       <div class="sb-section tab-local" data-section="folders"><div class="sb-title">Folders</div><div class="sb-list"></div></div>
-      <div class="sb-section tab-web" data-section="playlists"><div class="sb-title">Playlists</div><div class="sb-list"></div><div class="sb-note"></div></div>
+      <div class="sb-section tab-web" data-section="playlists">
+        <form id="web-add-form" class="reels-add-row web-add-row">
+          <input id="web-add-input" type="text" placeholder="Paste YouTube or Twitch link…" spellcheck="false">
+          <button type="submit" class="primary">Add</button>
+        </form>
+        <div class="sb-title">Playlists</div>
+        <div class="sb-list"></div>
+        <div class="sb-note"></div>
+      </div>
       <div class="sb-section tab-fav" data-section="favorites"><div class="sb-title fav-title">Favorites on this board<button class="fav-newfolder" title="New folder. Videos selected on the board go into it (and are starred).">+ Folder</button></div><div class="sb-list fav-list"></div><div class="sb-note fav-note">No favorites yet. Hover a video and click ☆ on its title bar to star it; it gets a gold ring and shows up here. Click a name here to fly to it.</div><div class="sb-note fav-help">Drag a name onto a folder to file it, or right-click it (or a tile's ★). Each folder's colour is the ring its videos wear.</div>
         <label class="menu-check fav-keep" title="A favorite that is playing keeps playing when you look elsewhere on the board, turned down this low, and is back at its own volume when it is in view again"><input type="checkbox" class="opt-favkeep"> Playing favorites keep playing out of view, at <input type="number" class="opt-favquiet" min="0" max="25" step="1" style="width:3.5em">% volume</label></div>
+      <div class="sb-section tab-reels" data-section="reels">
+        <div class="reels-head">
+          <span class="reels-status"><i class="reels-dot" id="reels-dot"></i><span id="reels-status-txt">Phone inbox</span></span>
+          <div class="reels-head-btns">
+            <button id="reels-setup-btn" type="button" class="primary" title="Connect your iPhone Share Sheet (works over Wi-Fi & Cellular)">iPhone Setup</button>
+            <button id="reels-poll-btn" type="button" title="Check inbox now">↻</button>
+            <button id="reels-folder-btn" type="button" title="Open downloaded Reels folder">📁</button>
+          </div>
+        </div>
+        <form id="reels-add-form" class="reels-add-row">
+          <input id="reels-add-input" type="text" placeholder="Paste Instagram Reel URL…" spellcheck="false">
+          <button type="submit">Add</button>
+        </form>
+        <input id="reels-search" class="reels-search" type="search" placeholder="Search saved reels…" spellcheck="false">
+        <div class="reels-list" id="reels-list"></div>
+      </div>
       <div id="sb-resize"></div>
     </aside>
     <div id="stage">
@@ -40,6 +64,7 @@
         <span class="hud-logo" aria-hidden="true">O</span>
         <button id="board-name" class="hud-name" title="Recent boards">Untitled board</button>
         <span class="hud-sep"></span>
+        <button id="btn-new-session" class="ib" data-icon="newdoc" title="New blank session (Ctrl+N)"></button>
         <div class="menu" id="open-menu">
           <span class="split"><button id="btn-open" class="ib" data-icon="open" title="Open a saved board (Ctrl+O)"></button><button id="btn-open-recent" class="ib ib-narrow" data-icon="chevron" title="Recent boards"></button></span>
           <div class="menu-list" id="recent-list" hidden></div>
@@ -332,13 +357,47 @@
   <div id="sync-editor" hidden>
     <div class="sed-top">
       <b class="sed-title">Sync editor</b>
-      <span class="sed-hint">Click a video to steer it · <kbd>←</kbd> <kbd>→</kbd> one frame · <kbd>Shift</kbd> ten · <kbd>Space</kbd> play both · <kbd>Shift+Space</kbd> play one · <kbd>Tab</kbd> the other one · <kbd>G</kbd> to its sync · drag or scroll the strip under it</span>
+      <span class="sed-hint">Click a video to steer · <kbd>←</kbd> <kbd>→</kbd> 1f · <kbd>Shift</kbd> 10f · <kbd>Space</kbd> play both · <kbd>Tab</kbd> switch · <kbd>C</kbd> A/B · <kbd>F</kbd> flip · <kbd>I</kbd>/<kbd>O</kbd> loop In/Out · <kbd>R</kbd> loop</span>
+      <div class="seg sed-view-mode" title="A/B compare view while syncing (C cycles Side by side / Wipe / Flip)">
+        <button type="button" data-sed-mode="split" class="active">Side by side</button>
+        <button type="button" data-sed-mode="wipe">Wipe</button>
+        <button type="button" data-sed-mode="flip">Flip</button>
+      </div>
       <button class="sed-done">Done (Esc)</button>
     </div>
+    <div class="sed-cmp" hidden>
+      <div class="sed-cmp-slot sed-cmp-a"></div>
+      <div class="sed-cmp-slot sed-cmp-b"></div>
+      <div class="sed-cmp-wipe" title="Drag to move the wipe"></div>
+      <div class="sed-cmp-label sed-cmp-label-a"></div>
+      <div class="sed-cmp-label sed-cmp-label-b"></div>
+      <button type="button" class="sed-cmp-flip-btn" hidden title="Flip between A and B (F)">Flip A/B (F)</button>
+    </div>
     <div class="sed-stage"></div>
+    <div class="sed-master" title="Master playhead: click, drag, or scroll to scrub BOTH videos together (follows your sync points, or keeps your current offset)">
+      <span class="sed-master-tag">MASTER</span>
+      <div class="sed-master-steps">
+        <button type="button" data-mstep="-1" title="Step BOTH videos back 1 frame (Alt+←, Shift+click: 10f)">◀</button>
+        <button type="button" data-mstep="1" title="Step BOTH videos forward 1 frame (Alt+→, Shift+click: 10f)">▶</button>
+      </div>
+      <div class="sed-master-track">
+        <div class="sed-over-loop sed-master-loop" hidden>
+          <div class="sed-loop-h in" title="Drag to adjust loop IN"></div>
+          <div class="sed-loop-h out" title="Drag to adjust loop OUT"></div>
+        </div>
+        <div class="sed-master-pts"></div>
+        <div class="sed-master-head"></div>
+      </div>
+      <span class="sed-master-time">00:00 / 00:00</span>
+    </div>
     <div class="sed-bar">
       <button class="sed-match">⚡ Match (M)</button>
       <button class="sed-both">▶ Play both</button>
+      <div class="sed-loop-ctl">
+        <button type="button" class="sed-loop-toggle" title="Keep looping between IN and OUT (R)">🔁 Loop</button>
+        <button type="button" class="sed-loop-in" title="Set loop IN at Main's current frame (I)">[ In</button>
+        <button type="button" class="sed-loop-out" title="Set loop OUT at Main's current frame (O)">Out ]</button>
+      </div>
       <button class="sed-add" title="These two frames are the same moment: keep it as a sync point (Enter)">◆ Sync here</button>
       <span class="sed-gap"></span>
       <button class="sed-prev" title="Previous sync point">‹</button>
@@ -602,6 +661,7 @@
         </div>
         <div class="rm-sync-actions">
           <button id="rm-sync-btn" type="button" class="primary">Sync Rocket Money…</button>
+          <button id="rm-import-csv-btn" type="button" title="Import an official Transactions CSV exported from Rocket Money in your browser">Import CSV…</button>
           <button id="rm-refresh-btn" type="button" hidden>Refresh</button>
           <button id="rm-disconnect-btn" type="button" hidden>Disconnect</button>
         </div>
@@ -621,6 +681,7 @@
       <div id="rm-panel-txs" hidden>
         <div class="rm-tx-toolbar">
           <input id="rm-tx-search" type="search" placeholder="Search charges (e.g. BlenderKit, 11/20)…" spellcheck="false">
+          <button id="rm-tx-import-btn" type="button" class="primary" title="Import an official Transactions CSV exported from Rocket Money in your browser">Import CSV…</button>
           <button id="rm-sync-tx-btn" type="button">Sync charges…</button>
         </div>
         <div class="rm-list" id="rm-tx-list"></div>
@@ -647,6 +708,14 @@
           <label class="rm-check"><input id="rm-f-trial" type="checkbox"> Mark as trial / track end date</label>
           <label class="rm-end-field" id="rm-f-end-wrap" hidden>Ends on <input id="rm-f-end-date" type="date"></label>
         </div>
+        <div class="rm-card-row">
+          <span class="rm-card-label">Payment card</span>
+          <div class="rm-card-seg" id="rm-f-card-seg" role="radiogroup" aria-label="Payment card">
+            <button type="button" class="rm-card-opt on" data-card="">None</button>
+            <button type="button" class="rm-card-opt is-discover" data-card="discover"><span class="rm-card-dot"></span>Discover</button>
+            <button type="button" class="rm-card-opt is-debit" data-card="debit"><span class="rm-card-dot"></span>Debit</button>
+          </div>
+        </div>
         <div class="rm-icon-row">
           <div class="rm-icon-preview" id="rm-f-preview"></div>
           <input id="rm-f-icon-url" type="text" placeholder="Website or icon URL (e.g. netflix.com)" spellcheck="false">
@@ -665,6 +734,30 @@
       <div class="modal-buttons">
         <span class="grow"></span>
         <button id="rm-close" type="button">Done</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="reels-setup-dialog" class="modal" hidden>
+    <div class="modal-box reels-setup-box" role="dialog" aria-label="iPhone Reels Inbox Setup">
+      <div class="modal-title">Send Instagram Reels from iPhone</div>
+      <p class="reels-setup-intro">Works over <strong>Wi-Fi or Cellular (5G/LTE)</strong> — even when your PC is asleep, Reels queue automatically and download into Ozy as soon as you open it.</p>
+      <label class="modal-field">Your private Ozy Inbox URL
+        <div class="reels-url-row">
+          <input id="reels-endpoint-input" type="text" readonly spellcheck="false">
+          <button id="reels-copy-url" type="button" class="primary">Copy</button>
+        </div>
+      </label>
+      <ol class="reels-steps">
+        <li>Open the built-in <strong>Shortcuts</strong> app on your iPhone and tap <strong>+</strong> to create a new shortcut.</li>
+        <li>Tap the <strong>ⓘ</strong> (Info) icon at the bottom → turn on <strong>Show in Share Sheet</strong> → set it to receive <strong>URLs</strong> and <strong>Text</strong>.</li>
+        <li>Add action <strong>Get Contents of URL</strong> → paste your private Ozy Inbox URL above → tap the arrow on that action → set <strong>Method</strong> to <code>POST</code> and <strong>Request Body</strong> to <code>File</code> → pick <strong>Shortcut Input</strong>.</li>
+        <li>Name the shortcut <strong>Send to Ozy</strong>. Now inside Instagram, tap <strong>Share → Send to Ozy</strong> on any Reel you want to keep!</li>
+      </ol>
+      <div class="modal-buttons">
+        <button id="reels-reset-topic" type="button" title="Generate a brand-new private URL if you ever need to revoke the old one">New private URL</button>
+        <span class="grow"></span>
+        <button id="reels-setup-close" type="button" class="primary">Done</button>
       </div>
     </div>
   </div>
@@ -739,6 +832,7 @@
   <script src="lib/todolist.js"></script>
   <script src="lib/calendar.js"></script>
   <script src="lib/rocketmoney.js"></script>
+  <script src="lib/reels.js"></script>
   <script src="lib/clipboard.js"></script>
   <script src="lib/hoverplay.js"></script>
   <script src="lib/scrub.js"></script>

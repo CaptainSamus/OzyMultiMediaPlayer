@@ -446,10 +446,17 @@ ipcMain.handle('pick-videos', async () => {
   return r.canceled ? [] : r.filePaths;
 });
 
+const DEFAULT_SAVES_DIR = 'G:\\Ozy Saves';
+function defaultSessionDir() {
+  try { if (fs.existsSync(DEFAULT_SAVES_DIR)) return DEFAULT_SAVES_DIR; } catch {}
+  return '';
+}
+
 ipcMain.handle('save-session-as', async (_e, data) => {
+  const dir = defaultSessionDir();
   const r = await dialog.showSaveDialog(win, {
     title: 'Save session',
-    defaultPath: 'session.mvp',
+    defaultPath: dir ? path.join(dir, 'session.mvp') : 'session.mvp',
     filters: [{ name: 'Ozy Multi Media Player session', extensions: ['mvp'] }],
   });
   if (r.canceled || !r.filePath) return null;
@@ -464,8 +471,10 @@ ipcMain.handle('save-session-to', async (_e, filePath, data) => {
 
 ipcMain.handle('load-session', async (_e, filePath) => {
   if (!filePath) {
+    const dir = defaultSessionDir();
     const r = await dialog.showOpenDialog(win, {
       title: 'Open session',
+      defaultPath: dir || undefined,
       properties: ['openFile'],
       filters: [{ name: 'Ozy Multi Media Player session', extensions: ['mvp'] }, { name: 'All files', extensions: ['*'] }],
     });
@@ -1852,15 +1861,39 @@ const RM_DOM_SCRAPE_JS = `(() => {
     const dateInfo = (calHit.date || calHit.day) ? calHit : rowHit;
     if (!dateInfo.date && !dateInfo.day) continue;
 
+    let cardEl = null;
     let cardText = rowHit.rowText || '';
-    if (!cardText) {
+    {
       let c = img.parentElement;
-      for (let d = 0; d < 5 && c && c !== document.body; d++) {
+      for (let d = 0; d < 6 && c && c !== document.body; d++) {
         const t = (c.innerText || '').trim();
-        if (t.length >= 2 && t.length <= 260) cardText = t;
+        if (t.length >= 2 && t.length <= 280) {
+          cardEl = c;
+          if (!cardText) cardText = t;
+        }
         if (/\\$\\s*\\d/.test(t)) break;
         c = c.parentElement;
       }
+    }
+
+    // Look for a payment account / bank badge image or card label inside the same subscription row
+    let accountIconUrl = '';
+    let accountName = '';
+    if (cardEl) {
+      const siblingImgs = Array.from(cardEl.querySelectorAll('img')).filter((other) => other !== img);
+      for (const other of siblingImgs) {
+        const osrc = cleanImgSrc(other);
+        if (!osrc || /logos\\.rocketmoney\\.com/i.test(osrc)) continue;
+        accountIconUrl = osrc;
+        const oalt = cleanName(other.getAttribute('alt') || other.getAttribute('title') || '');
+        if (oalt && !/^(logo|icon|avatar|image)$/i.test(oalt)) accountName = oalt;
+        break;
+      }
+    }
+    if (!accountName && cardText) {
+      const lines = cardText.split(/\\n+/).map((s) => s.trim()).filter(Boolean);
+      const cardLine = lines.find((l) => /\\b(discover|debit|checking|savings|bank|visa|mastercard|amex|ending in \\d{4}|[•*x]{2,4}\\d{4})\\b/i.test(l));
+      if (cardLine) accountName = cardLine.slice(0, 80);
     }
 
     const amtMatch = cardText.match(/\\$\\s*\\d+(?:,\\d{3})*(?:\\.\\d{1,2})?/);
@@ -1880,6 +1913,9 @@ const RM_DOM_SCRAPE_JS = `(() => {
       day: dateInfo.day || undefined,
       iconUrl: /^https?:\\/\\//i.test(src) ? src : '',
       iconDataUrl: /^data:image\\//i.test(src) ? src : '',
+      accountName,
+      accountIconUrl,
+      accountHint: cardText.slice(0, 240),
     });
   }
 
@@ -1896,79 +1932,113 @@ function rmUpdateHud(status) {
   try { rmWin.webContents.send('rm-hud-status', status); } catch {}
 }
 
+function isRmAppUrl(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl || ''));
+    return u.protocol === 'https:' && u.hostname === 'app.rocketmoney.com';
+  } catch {
+    return false;
+  }
+}
+
 function rmAttachNetworkCapture(targetWin) {
   const wc = targetWin.webContents;
-  try {
-    if (!wc.debugger.isAttached()) wc.debugger.attach('1.3');
-  } catch (e) {
-    log('warn', 'rocketmoney debugger attach failed', { err: String(e && e.message || e) });
-    return;
-  }
-  const enableNet = () => {
+  let listenerBound = false;
+
+  const detachNet = () => {
     if (targetWin.isDestroyed()) return;
+    try {
+      if (wc.debugger.isAttached()) wc.debugger.detach();
+    } catch {}
+    rmPendingReqs.clear();
+  };
+
+  const ensureNetForApp = (url) => {
+    if (targetWin.isDestroyed()) return;
+    // Never attach DevTools debugger on auth/login/2FA pages (e.g. auth.rocketaccount.com);
+    // only attach once navigation is actually on app.rocketmoney.com.
+    if (!isRmAppUrl(url)) {
+      detachNet();
+      return;
+    }
     try {
       if (!wc.debugger.isAttached()) wc.debugger.attach('1.3');
       wc.debugger.sendCommand('Network.enable', {
         maxTotalBufferSize: 50 * 1024 * 1024,
         maxResourceBufferSize: 10 * 1024 * 1024,
       }).catch(() => {});
-    } catch {}
-  };
-  enableNet();
-  wc.on('did-start-navigation', (_e, _url, isInPlace, isMainFrame) => {
-    if (isMainFrame && !isInPlace) enableNet();
-  });
-  wc.debugger.on('message', async (_event, method, params) => {
-    if (method === 'Network.responseReceived') {
-      const url = params && params.response && params.response.url || '';
-      const mime = String(params && params.response && params.response.mimeType || '').toLowerCase();
-      const status = params && params.response && params.response.status || 0;
-      const isRmHost = /rocketmoney\.com|truebill\.com/i.test(url);
-      const looksJson = /json|graphql/i.test(mime) || /\/graphql|\/api\/|recurring|subscrip|bill|calendar/i.test(url);
-      if (status >= 200 && status < 300 && isRmHost && looksJson) {
-        rmPendingReqs.set(params.requestId, url);
-      }
+    } catch (e) {
+      log('warn', 'rocketmoney debugger attach failed', { err: String(e && e.message || e) });
       return;
     }
-    if (method === 'Network.loadingFinished' && rmPendingReqs.has(params.requestId)) {
-      const url = rmPendingReqs.get(params.requestId);
-      rmPendingReqs.delete(params.requestId);
-      if (targetWin.isDestroyed()) return;
-      try {
-        const res = await wc.debugger.sendCommand('Network.getResponseBody', { requestId: params.requestId });
-        if (!res || !res.body) return;
-        const text = res.base64Encoded ? Buffer.from(res.body, 'base64').toString('utf8') : res.body;
-        if (!text || text.length > 6 * 1024 * 1024) return;
-        const trimmed = text.trim();
-        if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return;
-        const parsed = JSON.parse(trimmed);
-        rmCapturedPayloads.push({ url, body: parsed });
-        if (rmCapturedPayloads.length > 80) rmCapturedPayloads.shift();
-
-        const detected = RocketMoney.extractFromJsonPayloads(rmCapturedPayloads);
-        const detectedTxs = RocketMoney.extractTransactionsFromJsonPayloads(rmCapturedPayloads);
-        if (detected.length > 0 || detectedTxs.length > 0) {
-          const bits = [];
-          if (detected.length > 0) bits.push(`${detected.length} subscription${detected.length === 1 ? '' : 's'}`);
-          if (detectedTxs.length > 0) bits.push(`${detectedTxs.length} charge${detectedTxs.length === 1 ? '' : 's'}`);
-          rmUpdateHud({
-            count: detected.length,
-            txCount: detectedTxs.length,
-            message: `Found ${bits.join(' · ')} — click to sync`,
-          });
-          if (rmSilentMode && detected.length > 0 && !rmAutoSyncTimer) {
-            rmAutoSyncTimer = setTimeout(() => {
-              rmAutoSyncTimer = null;
-              rmCommitFromWindow({ closeAfter: true }).catch(() => {});
-            }, 1500);
-          }
+    if (listenerBound) return;
+    listenerBound = true;
+    wc.debugger.on('message', async (_event, method, params) => {
+      if (method === 'Network.responseReceived') {
+        const resUrl = params && params.response && params.response.url || '';
+        const mime = String(params && params.response && params.response.mimeType || '').toLowerCase();
+        const status = params && params.response && params.response.status || 0;
+        const isRmHost = /rocketmoney\.com|truebill\.com/i.test(resUrl) && !/auth\.rocketaccount\.com/i.test(resUrl);
+        const looksJson = /json|graphql/i.test(mime) || /\/graphql|\/api\/|recurring|subscrip|bill|calendar|transaction|account|bank|card|institution/i.test(resUrl);
+        if (status >= 200 && status < 300 && isRmHost && looksJson) {
+          rmPendingReqs.set(params.requestId, resUrl);
         }
-      } catch {}
-    }
+        return;
+      }
+      if (method === 'Network.loadingFinished' && rmPendingReqs.has(params.requestId)) {
+        const resUrl = rmPendingReqs.get(params.requestId);
+        rmPendingReqs.delete(params.requestId);
+        if (targetWin.isDestroyed()) return;
+        try {
+          const res = await wc.debugger.sendCommand('Network.getResponseBody', { requestId: params.requestId });
+          if (!res || !res.body) return;
+          const text = res.base64Encoded ? Buffer.from(res.body, 'base64').toString('utf8') : res.body;
+          if (!text || text.length > 6 * 1024 * 1024) return;
+          const trimmed = text.trim();
+          if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return;
+          const parsed = JSON.parse(trimmed);
+          rmCapturedPayloads.push({ url: resUrl, body: parsed });
+          if (rmCapturedPayloads.length > 150) rmCapturedPayloads.shift();
+
+          const detected = RocketMoney.extractFromJsonPayloads(rmCapturedPayloads);
+          const detectedTxs = RocketMoney.extractTransactionsFromJsonPayloads(rmCapturedPayloads);
+          if (detected.length > 0 || detectedTxs.length > 0) {
+            const bits = [];
+            if (detected.length > 0) bits.push(`${detected.length} subscription${detected.length === 1 ? '' : 's'}`);
+            if (detectedTxs.length > 0) bits.push(`${detectedTxs.length} charge${detectedTxs.length === 1 ? '' : 's'}`);
+            rmUpdateHud({
+              count: detected.length,
+              txCount: detectedTxs.length,
+              message: `Found ${bits.join(' · ')} — click to sync`,
+            });
+            if (rmSilentMode && detected.length > 0 && !rmAutoSyncTimer) {
+              rmAutoSyncTimer = setTimeout(() => {
+                rmAutoSyncTimer = null;
+                rmCommitFromWindow({ closeAfter: true }).catch(() => {});
+              }, 1500);
+            }
+          }
+        } catch {}
+      }
+    });
+  };
+
+  wc.on('did-start-navigation', (_e, url, isInPlace, isMainFrame) => {
+    if (isMainFrame && !isInPlace && !isRmAppUrl(url)) detachNet();
+  });
+  wc.on('did-redirect-navigation', (_e, url, isInPlace, isMainFrame) => {
+    if (isMainFrame && !isInPlace && !isRmAppUrl(url)) detachNet();
+  });
+  wc.on('did-navigate', (_e, url) => ensureNetForApp(url));
+  wc.on('did-finish-load', () => {
+    try {
+      if (isRmAppUrl(wc.getURL())) rmSession().cookies.flushStore().catch(() => {});
+    } catch {}
   });
 }
 
 async function rmCommitFromWindow({ closeAfter = true } = {}) {
+  let domRawItems = [];
   let domSubs = [];
   let domTxs = [];
   let hydratedPayloads = [];
@@ -1978,11 +2048,7 @@ async function rmCommitFromWindow({ closeAfter = true } = {}) {
     try {
       const scraped = await rmWin.webContents.executeJavaScript(RM_DOM_SCRAPE_JS, true);
       if (scraped && Array.isArray(scraped.items)) {
-        if (/\/transactions/i.test(currentUrl)) {
-          domTxs = RocketMoney.extractTransactionsFromDom(scraped.items);
-        } else {
-          domSubs = RocketMoney.extractFromDomItems(scraped.items);
-        }
+        domRawItems = scraped.items;
       }
       if (scraped && scraped.hydrated) {
         hydratedPayloads.push({ url: 'window.__NEXT_DATA__', body: scraped.hydrated });
@@ -1991,11 +2057,23 @@ async function rmCommitFromWindow({ closeAfter = true } = {}) {
   }
 
   const allPayloads = hydratedPayloads.length ? [...rmCapturedPayloads, ...hydratedPayloads] : rmCapturedPayloads;
-  const jsonSubs = RocketMoney.extractFromJsonPayloads(allPayloads);
-  const combined = RocketMoney.combineExtracted(jsonSubs, domSubs);
-
+  if (domRawItems.length) {
+    if (/\/transactions/i.test(currentUrl)) {
+      domTxs = RocketMoney.extractTransactionsFromDom(domRawItems, new Date(), allPayloads);
+    } else {
+      domSubs = RocketMoney.extractFromDomItems(domRawItems, new Date(), allPayloads);
+    }
+  }
+  const existing = rmReadStore();
   const jsonTxs = RocketMoney.extractTransactionsFromJsonPayloads(allPayloads);
   const combinedTxs = RocketMoney.combineTransactions(jsonTxs, domTxs);
+  const allKnownTxs = RocketMoney.mergeTransactions(existing.transactions, combinedTxs, 1000);
+
+  const jsonSubs = RocketMoney.extractFromJsonPayloads(allPayloads);
+  const combined = RocketMoney.enrichSubsFromTransactions(
+    RocketMoney.combineExtracted(jsonSubs, domSubs),
+    allKnownTxs
+  );
 
   if (jsonSubs.length === 0 && jsonTxs.length === 0) {
     const shapes = RocketMoney.summarizePayloadShapes(allPayloads);
@@ -2011,7 +2089,6 @@ async function rmCommitFromWindow({ closeAfter = true } = {}) {
     };
   }
 
-  const existing = rmReadStore();
   const prevIconByUrl = new Map();
   for (const s of [...existing.subscriptions, ...(existing.transactions || [])]) {
     if (s.iconUrl && s.iconDataUrl) prevIconByUrl.set(s.iconUrl, s.iconDataUrl);
@@ -2035,11 +2112,13 @@ async function rmCommitFromWindow({ closeAfter = true } = {}) {
   if (combinedTxs.length) {
     nextStore = {
       ...nextStore,
-      transactions: RocketMoney.mergeTransactions(nextStore.transactions, combinedTxs, 300),
+      transactions: RocketMoney.mergeTransactions(nextStore.transactions, combinedTxs, 1000),
     };
   }
   rmWriteStore(nextStore);
+  rmSession().cookies.flushStore().catch(() => {});
   const broadcastData = await rmBroadcast();
+  const diag = RocketMoney.inspectRecurringDiagnostics(allPayloads);
   log('info', 'rocketmoney synced', {
     incoming: combined.length,
     jsonCount: jsonSubs.length,
@@ -2048,6 +2127,12 @@ async function rmCommitFromWindow({ closeAfter = true } = {}) {
     txJsonCount: jsonTxs.length,
     totalSubs: nextStore.subscriptions.length,
     totalTxs: (nextStore.transactions || []).length,
+    accountMapSize: diag.accountMapSize,
+    cardCounts: diag.cardCounts,
+    skippedCount: diag.skippedCount,
+    matchedSchemas: diag.matchedSchemas,
+    nestedKeyShapes: diag.nestedKeyShapes,
+    skipped: diag.skipped,
   });
 
   if (closeAfter && rmWin && !rmWin.isDestroyed()) {
@@ -2096,6 +2181,27 @@ async function rmOpenWindow({ silent = false, page = 'recurring' } = {}) {
   });
 
   rmAttachNetworkCapture(rmWin);
+
+  // Allow OAuth/SSO/2FA verification popups inside the same isolated session (without preload/debugger)
+  rmWin.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https:\/\//i.test(url || '')) {
+      return {
+        action: 'allow',
+        overrideBrowserWindowOptions: {
+          width: 560,
+          height: 700,
+          autoHideMenuBar: true,
+          webPreferences: {
+            partition: RM_PARTITION,
+            contextIsolation: true,
+            nodeIntegration: false,
+            sandbox: true,
+          },
+        },
+      };
+    }
+    return { action: 'deny' };
+  });
 
   rmWin.webContents.on('did-fail-load', (_e, code, desc, url, isMainFrame) => {
     if (isMainFrame && code !== -3) {
@@ -2182,6 +2288,51 @@ ipcMain.handle('rm-save-subscriptions', async (_e, subs) => {
   return { ok: true, data: data || next };
 });
 
+ipcMain.handle('rm-import-csv', async () => {
+  let defaultPath;
+  try { defaultPath = app.getPath('downloads'); } catch {}
+  const r = await dialog.showOpenDialog(win || undefined, {
+    title: 'Import Rocket Money Transactions CSV',
+    defaultPath,
+    properties: ['openFile'],
+    filters: [
+      { name: 'CSV files', extensions: ['csv'] },
+      { name: 'All files', extensions: ['*'] },
+    ],
+  });
+  if (r.canceled || !r.filePaths[0]) return { ok: false, canceled: true };
+  try {
+    const stat = fs.statSync(r.filePaths[0]);
+    if (stat.size > 15 * 1024 * 1024) {
+      return { ok: false, error: 'CSV file is too large (max 15 MB).' };
+    }
+    const text = fs.readFileSync(r.filePaths[0], 'utf8');
+    const parsed = RocketMoney.parseRocketMoneyCsv(text, { fileName: path.basename(r.filePaths[0]) });
+    if (!parsed.transactions.length) {
+      return { ok: false, error: 'No transactions found in that CSV. Export your Transactions CSV from Rocket Money and try again.' };
+    }
+    const cur = rmReadStore();
+    const mergedTxs = RocketMoney.mergeTransactions(cur.transactions, parsed.transactions, 1000);
+    const enrichedSubs = RocketMoney.enrichSubsFromTransactions(cur.subscriptions, mergedTxs);
+    const next = rmWriteStore({
+      ...cur,
+      subscriptions: enrichedSubs,
+      transactions: mergedTxs,
+      lastSyncedAt: new Date().toISOString(),
+    });
+    const data = await rmBroadcast();
+    log('info', 'rocketmoney csv imported', {
+      rows: parsed.rowCount,
+      imported: parsed.transactions.length,
+      totalTxs: mergedTxs.length,
+    });
+    return { ok: true, importedCount: parsed.transactions.length, totalTxs: mergedTxs.length, data: data || next };
+  } catch (e) {
+    log('warn', 'rocketmoney csv import failed', { err: String(e && e.message || e) });
+    return { ok: false, error: 'Could not read that CSV file.' };
+  }
+});
+
 ipcMain.handle('rm-disconnect', async (_e, opts) => {
   try { await rmSession().clearStorageData(); } catch {}
   if (rmWin && !rmWin.isDestroyed()) rmWin.close();
@@ -2228,4 +2379,393 @@ ipcMain.handle('rm-fetch-icon', async (_e, rawUrl) => {
     if (fav) return { ok: true, iconDataUrl: fav };
   } catch {}
   return { ok: false };
+});
+
+// ---- Phone-to-Ozy Instagram Reels Inbox & Catalogue (ntfy.sh + bundled yt-dlp) ----
+const https = require('https');
+const Reels = require('./lib/reels');
+const reelsStorePath = () => path.join(app.getPath('userData'), 'reels-catalogue.json');
+const reelsDirPath = () => path.join(app.getPath('userData'), 'reels');
+
+let reelsStreamReq = null;
+let reelsReconnectTimer = null;
+let reelsReconnectMs = 4000;
+let reelsStreamConnected = false;
+let reelsDownloading = false;
+
+function reelsReadStore() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(reelsStorePath(), 'utf8'));
+    const norm = Reels.normalizeStore(raw);
+    // Reset any stuck "downloading" state left over from a previous run
+    let changed = false;
+    for (const r of norm.reels) {
+      if (r.status === 'downloading') { r.status = 'queued'; changed = true; }
+    }
+    if (changed) reelsWriteStore(norm);
+    return norm;
+  } catch {
+    const fresh = Reels.normalizeStore({}, Reels.makeTopic(crypto.randomBytes(12).toString('hex')));
+    reelsWriteStore(fresh);
+    return fresh;
+  }
+}
+
+function reelsWriteStore(store) {
+  const clean = Reels.normalizeStore(store);
+  try {
+    fs.mkdirSync(path.dirname(reelsStorePath()), { recursive: true });
+    fs.writeFileSync(reelsStorePath(), JSON.stringify(clean, null, 2));
+  } catch (e) {
+    log('warn', 'reels store write failed', { err: String(e && e.message || e) });
+  }
+  return clean;
+}
+
+function reelsPayload(store = null) {
+  const s = store || reelsReadStore();
+  return {
+    ...s,
+    endpointUrl: Reels.endpointUrl(s.topic, s.relayUrl),
+    connected: reelsStreamConnected,
+  };
+}
+
+function reelsBroadcast(store = null) {
+  const payload = reelsPayload(store);
+  for (const w of ozyWindows()) {
+    try { w.webContents.send('reels-update', payload); } catch {}
+  }
+  return payload;
+}
+
+function reelsQueueUrls(urls, lastMsgId = '') {
+  let store = reelsReadStore();
+  let addedCount = 0;
+  for (const url of urls) {
+    const res = Reels.upsertReel(store, { url, status: 'queued', addedAt: new Date().toISOString() });
+    store = res.store;
+    if (res.added) addedCount++;
+  }
+  if (lastMsgId) store = { ...store, lastMessageId: lastMsgId };
+  if (addedCount > 0 || lastMsgId) {
+    reelsWriteStore(store);
+    reelsBroadcast(store);
+  }
+  if (addedCount > 0) reelsPumpDownloads();
+  return { store, addedCount };
+}
+
+async function reelsHandleNtfyLine(line) {
+  const msg = Reels.parseNtfyLine(line);
+  if (!msg) return 0;
+  let urls = msg.urls || [];
+  // Apple Shortcuts with Request Body = File uploads the Instagram page HTML as an attachment;
+  // fetch the attachment and extract the canonical Reel URL automatically.
+  if (!urls.length && msg.attachmentUrl) {
+    try {
+      const ctl = new AbortController();
+      const timer = setTimeout(() => ctl.abort(), 10000);
+      try {
+        const res = await fetch(msg.attachmentUrl, { signal: ctl.signal });
+        if (res.ok) {
+          const text = await res.text();
+          const fromHtml = Reels.extractReelUrlFromHtml(text);
+          if (fromHtml) urls = [fromHtml];
+          else urls = Reels.extractReelUrls(text).slice(0, 1);
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch (e) {
+      log('warn', 'reels attachment fetch failed', { err: String(e && e.message || e) });
+    }
+  }
+  if (urls.length) {
+    const { addedCount } = reelsQueueUrls(urls, msg.msgId);
+    if (addedCount > 0) log('info', 'reels received from phone', { added: addedCount });
+    return addedCount;
+  }
+  if (msg.msgId) {
+    const store = reelsReadStore();
+    if (store.lastMessageId !== msg.msgId) reelsWriteStore({ ...store, lastMessageId: msg.msgId });
+  }
+  return 0;
+}
+
+async function reelsPollInbox({ rescanIfEmpty = false } = {}) {
+  const store = reelsReadStore();
+  const base = Reels.endpointUrl(store.topic, store.relayUrl);
+  if (!base) return { ok: false, addedCount: 0 };
+  const useAll = !store.lastMessageId || (rescanIfEmpty && !store.reels.length);
+  const since = useAll ? 'all' : encodeURIComponent(store.lastMessageId);
+  const url = `${base}/json?poll=1&since=${since}`;
+  let addedTotal = 0;
+  try {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 12000);
+    try {
+      const res = await fetch(url, { signal: ctl.signal, headers: { Accept: 'application/x-ndjson,application/json' } });
+      if (!res.ok) return { ok: false, addedCount: 0 };
+      const text = await res.text();
+      for (const line of text.split(/\r?\n/)) {
+        addedTotal += await reelsHandleNtfyLine(line);
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+    return { ok: true, addedCount: addedTotal };
+  } catch (e) {
+    log('warn', 'reels poll failed', { err: String(e && e.message || e) });
+    return { ok: false, addedCount: addedTotal };
+  }
+}
+
+function reelsStopStream() {
+  if (reelsReconnectTimer) { clearTimeout(reelsReconnectTimer); reelsReconnectTimer = null; }
+  if (reelsStreamReq) {
+    try { reelsStreamReq.destroy(); } catch {}
+    reelsStreamReq = null;
+  }
+  reelsStreamConnected = false;
+}
+
+function reelsStartStream() {
+  reelsStopStream();
+  if (quitting) return;
+  const store = reelsReadStore();
+  const base = Reels.endpointUrl(store.topic, store.relayUrl);
+  if (!base) return;
+  const since = store.lastMessageId ? `?since=${encodeURIComponent(store.lastMessageId)}` : '';
+  const streamUrl = `${base}/json${since}`;
+  try {
+    let buf = '';
+    const req = https.get(streamUrl, { headers: { Accept: 'application/x-ndjson' } }, (res) => {
+      if (res.statusCode !== 200) {
+        res.resume();
+        scheduleReelsReconnect();
+        return;
+      }
+      reelsStreamConnected = true;
+      reelsReconnectMs = 4000;
+      reelsBroadcast();
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => {
+        buf += chunk;
+        let nl;
+        while ((nl = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, nl);
+          buf = buf.slice(nl + 1);
+          reelsHandleNtfyLine(line).catch(() => {});
+        }
+      });
+      res.on('end', () => {
+        reelsStreamConnected = false;
+        reelsBroadcast();
+        scheduleReelsReconnect();
+      });
+      res.on('error', () => {
+        reelsStreamConnected = false;
+        scheduleReelsReconnect();
+      });
+    });
+    req.on('error', () => {
+      reelsStreamConnected = false;
+      scheduleReelsReconnect();
+    });
+    reelsStreamReq = req;
+  } catch {
+    scheduleReelsReconnect();
+  }
+}
+
+function scheduleReelsReconnect() {
+  if (quitting || reelsReconnectTimer) return;
+  const wait = reelsReconnectMs;
+  reelsReconnectMs = Math.min(60000, Math.round(reelsReconnectMs * 1.6));
+  reelsReconnectTimer = setTimeout(() => {
+    reelsReconnectTimer = null;
+    reelsStartStream();
+  }, wait);
+}
+
+function reelsDownloadOne(reel) {
+  return new Promise((resolve) => {
+    const ytdlp = binPath('yt-dlp');
+    if (!fs.existsSync(ytdlp)) {
+      return resolve({ ok: false, error: 'yt-dlp not found' });
+    }
+    const dir = reelsDirPath();
+    try { fs.mkdirSync(dir, { recursive: true }); } catch {}
+    const safeId = String(reel.id || 'reel').replace(/[^A-Za-z0-9_-]/g, '_');
+    const outTpl = path.join(dir, `${safeId}.%(ext)s`);
+    const binDir = path.dirname(binPath('ffmpeg'));
+    const args = [
+      '--no-playlist',
+      '--no-warnings',
+      '--newline',
+      '--ffmpeg-location', binDir,
+      '-f', 'bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b',
+      '--merge-output-format', 'mp4',
+      '--write-info-json',
+      '--write-thumbnail',
+      '--convert-thumbnails', 'jpg',
+      '-o', outTpl,
+      reel.url,
+    ];
+    let tail = '';
+    const child = spawn(ytdlp, args, { windowsHide: true });
+    const onText = (d) => { tail = (tail + d.toString()).slice(-1500); };
+    child.stdout.on('data', onText);
+    child.stderr.on('data', onText);
+    child.on('error', (err) => resolve({ ok: false, error: String(err && err.message || err) }));
+    child.on('close', (code) => {
+      if (code !== 0) {
+        logTool('yt-dlp reel download', args, new Error('exit ' + code), tail);
+        const msg = /login|cookies|private|rate-limit/i.test(tail)
+          ? 'Instagram requires login or blocked this Reel (private account or rate limit).'
+          : 'Could not download this Reel — click Retry to try again.';
+        return resolve({ ok: false, error: msg });
+      }
+      const mp4Path = path.join(dir, `${safeId}.mp4`);
+      let finalPath = fs.existsSync(mp4Path) ? mp4Path : '';
+      if (!finalPath) {
+        try {
+          const hit = fs.readdirSync(dir).find((f) => f.startsWith(`${safeId}.`) && /\.(mp4|webm|mkv|mov)$/i.test(f));
+          if (hit) finalPath = path.join(dir, hit);
+        } catch {}
+      }
+      if (!finalPath) return resolve({ ok: false, error: 'Downloaded file not found.' });
+
+      let title = reel.title || '';
+      let creator = reel.creator || '';
+      let duration = reel.duration || 0;
+      const infoPath = path.join(dir, `${safeId}.info.json`);
+      if (fs.existsSync(infoPath)) {
+        try {
+          const info = JSON.parse(fs.readFileSync(infoPath, 'utf8'));
+          const rawTitle = String(info.title || info.description || '').replace(/\s+/g, ' ').trim();
+          if (rawTitle) title = rawTitle.slice(0, 180);
+          const rawUser = String(info.uploader_id || info.uploader || info.channel || '').trim();
+          if (rawUser) creator = rawUser.startsWith('@') ? rawUser : `@${rawUser}`;
+          if (Number(info.duration) > 0) duration = Number(info.duration);
+        } catch {}
+        try { fs.unlinkSync(infoPath); } catch {}
+      }
+
+      let thumbDataUrl = reel.thumbDataUrl || '';
+      const thumbPath = path.join(dir, `${safeId}.jpg`);
+      if (fs.existsSync(thumbPath)) {
+        try {
+          const img = nativeImage.createFromPath(thumbPath);
+          if (!img.isEmpty()) {
+            const sz = img.getSize();
+            const resized = sz.width > 160 ? img.resize({ width: 160, quality: 'good' }) : img;
+            const jpg = resized.toJPEG(78);
+            if (jpg && jpg.length <= 140 * 1024) {
+              thumbDataUrl = `data:image/jpeg;base64,${jpg.toString('base64')}`;
+            }
+          }
+        } catch {}
+        try { fs.unlinkSync(thumbPath); } catch {}
+      }
+      resolve({ ok: true, filePath: finalPath, title, creator, duration, thumbDataUrl });
+    });
+  });
+}
+
+async function reelsPumpDownloads() {
+  if (reelsDownloading || quitting) return;
+  reelsDownloading = true;
+  try {
+    while (!quitting) {
+      const store = reelsReadStore();
+      const next = store.reels.find((r) => r.status === 'queued');
+      if (!next) break;
+      let cur = Reels.upsertReel(store, { ...next, status: 'downloading', error: '' }).store;
+      reelsWriteStore(cur);
+      reelsBroadcast(cur);
+
+      const res = await reelsDownloadOne(next);
+      const latest = reelsReadStore();
+      if (res.ok) {
+        cur = Reels.upsertReel(latest, {
+          ...next,
+          status: 'ready',
+          error: '',
+          filePath: res.filePath,
+          title: res.title || next.title,
+          creator: res.creator || next.creator,
+          duration: res.duration || next.duration,
+          thumbDataUrl: res.thumbDataUrl || next.thumbDataUrl,
+        }).store;
+        log('info', 'reel downloaded', { id: next.id, creator: res.creator || '' });
+      } else {
+        cur = Reels.upsertReel(latest, { ...next, status: 'error', error: res.error || 'Download failed' }).store;
+      }
+      reelsWriteStore(cur);
+      reelsBroadcast(cur);
+    }
+  } finally {
+    reelsDownloading = false;
+  }
+}
+
+app.whenReady().then(() => {
+  setTimeout(() => {
+    reelsPollInbox({ rescanIfEmpty: true }).finally(() => {
+      reelsStartStream();
+      reelsPumpDownloads();
+    });
+  }, 2500);
+});
+app.on('will-quit', reelsStopStream);
+
+ipcMain.handle('reels-get-data', () => reelsPayload());
+ipcMain.handle('reels-add-url', (_e, rawText) => {
+  const urls = Reels.extractReelUrls(rawText);
+  if (!urls.length) return { ok: false, error: 'Paste an Instagram Reel or Post URL (instagram.com/reel/...).' };
+  const { store, addedCount } = reelsQueueUrls(urls);
+  return { ok: true, addedCount, data: reelsPayload(store) };
+});
+ipcMain.handle('reels-poll', async () => {
+  const r = await reelsPollInbox({ rescanIfEmpty: true });
+  reelsPumpDownloads();
+  return { ok: r.ok, addedCount: r.addedCount, data: reelsPayload() };
+});
+ipcMain.handle('reels-retry', (_e, id) => {
+  const store = reelsReadStore();
+  const target = store.reels.find((r) => r.id === id);
+  if (!target) return { ok: false };
+  const next = Reels.upsertReel(store, { ...target, status: 'queued', error: '' }).store;
+  reelsWriteStore(next);
+  const data = reelsBroadcast(next);
+  reelsPumpDownloads();
+  return { ok: true, data };
+});
+ipcMain.handle('reels-remove', (_e, id) => {
+  const store = reelsReadStore();
+  const { store: next, removed } = Reels.removeReel(store, id);
+  if (removed && removed.filePath) {
+    try { if (fs.existsSync(removed.filePath)) fs.unlinkSync(removed.filePath); } catch {}
+  }
+  reelsWriteStore(next);
+  const data = reelsBroadcast(next);
+  return { ok: true, data };
+});
+ipcMain.handle('reels-reset-topic', () => {
+  const store = reelsReadStore();
+  const next = reelsWriteStore({
+    ...store,
+    topic: Reels.makeTopic(crypto.randomBytes(12).toString('hex')),
+    lastMessageId: '',
+  });
+  reelsStartStream();
+  return { ok: true, data: reelsBroadcast(next) };
+});
+ipcMain.handle('reels-open-folder', async () => {
+  const dir = reelsDirPath();
+  try { fs.mkdirSync(dir, { recursive: true }); } catch {}
+  const err = await require('electron').shell.openPath(dir);
+  return { ok: !err, error: err || '' };
 });

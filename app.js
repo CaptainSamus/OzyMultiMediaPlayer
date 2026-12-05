@@ -55,6 +55,12 @@ function observePb(tile) {
 const grid = document.getElementById('grid');
 const canvas = document.getElementById('canvas');
 const emptyEl = document.getElementById('empty');
+let emptyWelcomeDismissed = false;
+function dismissEmptyWelcome() {
+  if (emptyWelcomeDismissed) return;
+  emptyWelcomeDismissed = true;
+  if (emptyEl) emptyEl.classList.add('hidden');
+}
 const countEl = document.getElementById('count');
 const statusEl = document.getElementById('status');
 const tileTemplate = document.getElementById('tile-template');
@@ -196,7 +202,7 @@ function setStatus(msg, ms = 4000) {
 let appVersion = ''; // e.g. 0.2.0.3, or 0.2.0.3-dev from source
 window.api.version().then((v) => { appVersion = v || ''; updateChrome(); });
 function updateChrome() {
-  emptyEl.classList.toggle('hidden', tiles.length > 0);
+  emptyEl.classList.toggle('hidden', tiles.length > 0 || emptyWelcomeDismissed);
   renderEmptyRecent(); // the empty-board hint lists the latest sessions
   // 'videos' while it is all videos; 'items' once pictures, notes or text are on the board too (a Miro import)
   const noun = tiles.every((t) => t.video || t.yt || t.type === 'sequence') ? 'video' : 'item';
@@ -522,23 +528,28 @@ function scheduleOffscreen() { clearTimeout(offscreenTimer); offscreenTimer = se
 // tile's place, size and everything else stay as they are; only the drawing goes. Videos are left
 // alone: the live budget already decides what they decode.
 const CULL_MARGIN = 0.5;   // of the view, each side: tiles that near are kept, so a pan never shows a gap
-const TINY_PX = 28;        // shorter than this on screen: no title bar or handles (nothing to aim at)
+const TINY_PX = 76;        // smaller than this on screen: hide overlay controls & unselected handles so 100% of the tile moves cleanly
 let cullView = null;       // the view in board coordinates, set by applyBoardView
 const cullable = (t) => t.type === 'image' || t.type === 'text' || t.type === 'line';
 function cullTile(t) {
-  if (!cullable(t) || !t.board) return;
+  if (!t || !t.board) return;
   const v = cullView;
-  const out = !!v && isBoard() && !t.editing && !selection.has(t) && (t.board.x > v.x1 || t.board.x + t.board.w < v.x0 || t.board.y > v.y1 || t.board.y + t.board.h < v.y0);
-  if (out !== !!t.culled) {
-    t.culled = out;
-    t.el.classList.toggle('culled', out);
-    if (!out && t.type === 'text' && t.needsMeasure) { t.needsMeasure = false; renderTextTile(t); } // its height was left as it was while off the page
+  if (cullable(t)) {
+    const out = !!v && isBoard() && !t.editing && !selection.has(t) && (t.board.x > v.x1 || t.board.x + t.board.w < v.x0 || t.board.y > v.y1 || t.board.y + t.board.h < v.y0);
+    if (out !== !!t.culled) {
+      t.culled = out;
+      t.el.classList.toggle('culled', out);
+      if (!out && t.type === 'text' && t.needsMeasure) { t.needsMeasure = false; renderTextTile(t); } // its height was left as it was while off the page
+    }
   }
-  const tiny = !!v && isBoard() && t.board.h * board.zoom < TINY_PX;
+  const sw = t.board.w * board.zoom, sh = t.board.h * board.zoom;
+  const tiny = !!v && isBoard() && !t.frame && !t.calendar && !t.editing && Math.min(sw, sh) < TINY_PX;
   if (tiny !== !!t.tiny) { t.tiny = tiny; t.el.classList.toggle('tiny', tiny); }
+  const volOff = !!v && isBoard() && (sw < 220 || sh < 150);
+  if (volOff !== !!t.volOff) { t.volOff = volOff; t.el.classList.toggle('vol-off', volOff); }
 }
 function applyCulling() {
-  if (!isBoard()) { cullView = null; for (const t of tiles) { if (t.culled) { t.culled = false; t.el.classList.remove('culled'); } if (t.tiny) { t.tiny = false; t.el.classList.remove('tiny'); } } return; }
+  if (!isBoard()) { cullView = null; for (const t of tiles) { if (t.culled) { t.culled = false; t.el.classList.remove('culled'); } if (t.tiny) { t.tiny = false; t.el.classList.remove('tiny'); } if (t.volOff) { t.volOff = false; t.el.classList.remove('vol-off'); } } return; }
   const r = gridRect();
   const z = board.zoom, mx = r.width * CULL_MARGIN, my = r.height * CULL_MARGIN;
   cullView = { x0: (-mx - board.panX) / z, y0: (-my - board.panY) / z, x1: (r.width + mx - board.panX) / z, y1: (r.height + my - board.panY) / z };
@@ -557,6 +568,9 @@ function applyBoardView() {
     else { clearTimeout(uiScaleTimer); uiScaleTimer = setTimeout(setUiScaleNow, UI_SCALE_SETTLE_MS); }
   }
   applyCulling();
+  if (!emptyWelcomeDismissed && tiles.length === 0 && (Math.hypot(board.panX, board.panY) >= 80 || Math.abs(board.zoom - 1) >= 0.15)) {
+    dismissEmptyWelcome();
+  }
   // the dots: 24 board px apart, four times wider each time they would crowd closer than 12 screen px
   let spacing = 24 * board.zoom;
   while (spacing < 12) spacing *= 4;
@@ -576,7 +590,10 @@ function layoutTiles() {
   } else {
     canvas.style.transform = ''; // the board's pan/zoom must not leak into the gallery
     canvas.style.setProperty('--ui-scale', '1'); lastUiScale = '1';
-    applyCulling(); // everything back on the page for the gallery
+    applyCulling();
+  if (!emptyWelcomeDismissed && tiles.length === 0 && (Math.hypot(board.panX, board.panY) >= 80 || Math.abs(board.zoom - 1) >= 0.15)) {
+    dismissEmptyWelcome();
+  } // everything back on the page for the gallery
     updateZoomUI();
   }
   scheduleOffscreen();
@@ -1048,11 +1065,15 @@ function syncEngineTick() {
         const p = m.tile.pb;
         const want = Groups.at(m, gt);
         const inside = Groups.plays(m, gt);
+        const wantRate = clamp((g.rate || 1) * Groups.rateAt(m, gt), 0.25, 4);
+        if (!p.web && Math.abs((p.rate || 1) - wantRate) > 0.002) p.rate = wantRate;
         if (inside && p.paused) p.play();   // its start was reached
         if (!inside && !p.paused) p.pause(); // waiting at 0 or holding at the end
         // YouTube on either side: ~¼ s slack, and none while it is still settling after a seek
         // a sequence moves in whole frames, so give it 1.5 frames of slack at low frame rates
-        const slack = p.web || lead.tile.pb.web ? Groups.DRIFT_WEB : Math.max(Groups.DRIFT, p.frameSlack || 0, lead.tile.pb.frameSlack || 0);
+        // When using multi-point sync on local videos, tighten slack to ~0.045s (~1.3 frames) so 1-2 frame corrections hold
+        const baseDrift = (m.points && m.points.length > 1) ? 0.045 : Groups.DRIFT;
+        const slack = p.web || lead.tile.pb.web ? Groups.DRIFT_WEB : Math.max(baseDrift, p.frameSlack || 0, lead.tile.pb.frameSlack || 0);
         if (!p.settling && Math.abs(p.time - want) > slack) p.time = want;
       }
     } finally { syncing = false; }
@@ -1066,7 +1087,8 @@ function syncEngineTick() {
 // Each synced group gets a small bar on the board, just above its videos: play/pause, the main
 // video's time, previous / next sync point, + Sync point. It can be dragged, but only so far from
 // the videos.
-const SYNC_NEAR = 1.0; // s: a new sync point this close to one already there re-does that one
+// const SYNC_NEAR = 1.0; // DISABLED (Mark, 2026-12-05): 1.0s deleted dense nearby sync points; only replace if on the same frame
+const SYNC_NEAR = 0.04; // s (~1 frame): only replaces an existing sync point at essentially the exact same frame
 function syncRecord(t) {
   const s = t.sync || (t.group && t.group.stash && t.group.stash.get(t)) || null;
   if (!s) return null;
@@ -1209,7 +1231,8 @@ async function findCuts(g, main, followers, at) {
     for (const [p, n] of [[pts[i - 1], pts[i]], [pts[i], pts[i + 1]]]) {
       if (!p || !n || n.t < p.t) continue;
       const dg = n.g - p.g, dt = n.t - p.t;
-      if (Math.abs(dg - dt) < 0.1 || dg > 600 || dg < 2) continue;
+      // Never inject automatic cut points into timing/VFR drift segments or small (< 1.5s) adjustments
+      if (Groups.isWarpSeg(p, n) || Math.abs(dg - dt) < 1.5 || dg > 600 || dg < 2) continue;
       const o1 = p.g - p.t, o2 = n.g - n.t, gap = Math.max(0, dg - dt), skip = Math.max(0, dt - dg);
       const b0 = Math.max(0, Math.min(p.t, n.t - dg) - 0.5), b1 = Math.min(f.pb.duration || Infinity, Math.max(p.t + dg, n.t) + 0.5);
       const [ua, ub] = await Promise.all([window.api.audioPcm(main.path, p.g - S_M, dg), window.api.audioPcm(f.path, b0, b1 - b0)]);
@@ -1537,7 +1560,7 @@ function clearSelBarOfSyncBars() {
 // (right is later), scroll it one frame at a time. The video last clicked is the one the keys steer.
 // ⚡ Match lines the other one up by sound, then by picture (that is what has to line up; in a
 // capture the sound can sit a few frames off it). ◆ Sync here keeps the moment as a sync point.
-const sed = { el: document.getElementById('sync-editor'), g: null, main: null, f: null, active: 1, saved: 0, raf: 0, span: 8, wave: new Map(), busy: false, drawn: [null, null] };
+const sed = { el: document.getElementById('sync-editor'), g: null, main: null, f: null, active: 1, saved: 0, raf: 0, span: 8, wave: new Map(), busy: false, drawn: [null, null], mode: 'split', wipe: 50, showA: true, loop: { on: false, inT: null, outT: null }, playFollowsSync: false };
 const sedQ = (s) => sed.el.querySelector(s);
 const sedOpen = () => !!sed.g;
 const sedTile = (i) => (i === 0 ? sed.main : sed.f);
@@ -1556,7 +1579,7 @@ const sedTC = (t, time) => `${Frames.timecode(time, sedFps(t))}`;
     p.innerHTML = `<div class="sed-head"><span class="sed-role"></span><b class="sed-name"></b><select class="sed-which" hidden title="Which video to line up with the main one"></select><button class="sed-tosync" hidden title="Put it where the sync puts it for the main video's frame (G)">⤓ Go to its sync</button><button class="sed-mkmain" hidden title="Make this the video the others follow">Make this the main video</button></div>
       <div class="sed-media"></div>
       <div class="sed-read"><span class="sed-tc"></span><span class="sed-fr"></span><span class="sed-delta"></span></div>
-      <div class="sed-over" title="The whole video: click or drag to jump"><div class="sed-over-pts"></div><div class="sed-over-head"></div></div>
+      <div class="sed-over" title="The whole video: click or drag to jump (drag teal IN/OUT brackets to adjust loop)"><div class="sed-over-loop" hidden>${i === 0 ? '<div class="sed-loop-h in" title="Drag to adjust loop IN"></div><div class="sed-loop-h out" title="Drag to adjust loop OUT"></div>' : ''}</div><div class="sed-over-pts"></div><div class="sed-over-head"></div></div>
       <canvas class="sed-jog" title="Drag to scrub frame by frame (right is later) · scroll: one frame (Shift: ten) · Ctrl+scroll: show more or less"></canvas>
       <div class="sed-btns"><button data-step="-10" title="Back ten frames (Shift+←)">−10</button><button data-step="-1" title="Back one frame (←)">◀ 1</button><button class="sed-play" title="Play / pause this one (Space)">▶</button><button data-step="1" title="Forward one frame (→)">1 ▶</button><button data-step="10" title="Forward ten frames (Shift+→)">+10</button></div>`;
     stage.appendChild(p);
@@ -1575,10 +1598,61 @@ const sedTC = (t, time) => `${Frames.timecode(time, sedFps(t))}`;
     p.querySelector('.sed-mkmain').addEventListener('click', () => sedMakeMain());
     p.querySelector('.sed-tosync').addEventListener('click', () => sedToSync());
     p.querySelector('.sed-which').addEventListener('change', (e) => sedSetFollower(sed.g && [...sed.g.members].find((t) => t.id === e.target.value)));
-    // the whole video
+    // the whole video (plus draggable IN/OUT loop brackets on Main's overview bar)
     const over = p.querySelector('.sed-over');
+    if (i === 0) {
+      const loopBar = over.querySelector('.sed-over-loop');
+      const startLoopDrag = (kind, e) => {
+        if (e.button !== 0 || !sedOpen()) return;
+        e.preventDefault(); e.stopPropagation();
+        sedEnsureLoopRange();
+        const dur = sed.main.pb.duration || 0;
+        if (!dur) return;
+        const r = over.getBoundingClientRect();
+        const x0 = e.clientX;
+        const in0 = sed.loop.inT, out0 = sed.loop.outT;
+        const minGap = Math.max(0.1, 2 / sedFps(sed.main));
+        const target = e.currentTarget;
+        try { target.setPointerCapture(e.pointerId); } catch {}
+        const move = (ev) => {
+          const tAt = clamp((ev.clientX - r.left) / r.width, 0, 1) * dur;
+          if (kind === 'in') {
+            sed.loop.inT = clamp(tAt, 0, Math.max(0, sed.loop.outT - minGap));
+            if (sed.main.pb.paused) sedSeek(sed.main, sed.loop.inT);
+          } else if (kind === 'out') {
+            sed.loop.outT = clamp(tAt, Math.min(dur, sed.loop.inT + minGap), dur);
+            if (sed.main.pb.paused) sedSeek(sed.main, sed.loop.outT);
+          } else {
+            const dt = ((ev.clientX - x0) / r.width) * dur;
+            const len = out0 - in0;
+            const nextIn = clamp(in0 + dt, 0, Math.max(0, dur - len));
+            sed.loop.inT = nextIn;
+            sed.loop.outT = nextIn + len;
+          }
+          sed.loop.on = true;
+          sedUpdateLoopUi();
+        };
+        const up = () => {
+          target.removeEventListener('pointermove', move);
+          target.removeEventListener('pointerup', up);
+          target.removeEventListener('pointercancel', up);
+          target.removeEventListener('lostpointercapture', up);
+        };
+        target.addEventListener('pointermove', move);
+        target.addEventListener('pointerup', up);
+        target.addEventListener('pointercancel', up);
+        target.addEventListener('lostpointercapture', up);
+      };
+      loopBar.querySelector('.sed-loop-h.in').addEventListener('pointerdown', (e) => startLoopDrag('in', e));
+      loopBar.querySelector('.sed-loop-h.out').addEventListener('pointerdown', (e) => startLoopDrag('out', e));
+      loopBar.addEventListener('pointerdown', (e) => {
+        if (e.target.closest('.sed-loop-h')) return;
+        startLoopDrag('move', e);
+      });
+    }
     over.addEventListener('pointerdown', (e) => {
       if (e.button !== 0 || !sedOpen()) return;
+      if (e.target.closest('.sed-over-loop')) return;
       e.preventDefault();
       const t = sedTile(i), r = over.getBoundingClientRect();
       const go = (ev) => sedSeek(t, clamp((ev.clientX - r.left) / r.width, 0, 1) * (t.pb.duration || 0));
@@ -1587,11 +1661,59 @@ const sedTC = (t, time) => `${Frames.timecode(time, sedFps(t))}`;
       const up = () => { over.removeEventListener('pointermove', go); over.removeEventListener('pointerup', up); over.removeEventListener('lostpointercapture', up); };
       over.addEventListener('pointermove', go); over.addEventListener('pointerup', up); over.addEventListener('lostpointercapture', up);
     });
-    // the frame strip: drag to scrub (right is later), a click without a drag jumps there
+    // the frame strip: drag to scrub (right is later), or grab teal IN/OUT bar on Main to fine-tune loop edges
     const jog = p.querySelector('.sed-jog');
+    const hitJogLoopEdge = (ev) => {
+      if (i !== 0 || !sedOpen() || sed.loop.inT === null || sed.loop.outT === null) return '';
+      const r = jog.getBoundingClientRect();
+      if (!r.width) return '';
+      const pps = r.width / sed.span;
+      const x0 = sed.main.pb.time - sed.span / 2;
+      const lx = ev.clientX - r.left;
+      const inX = (sed.loop.inT - x0) * pps;
+      const outX = (sed.loop.outT - x0) * pps;
+      const dIn = Math.abs(lx - inX), dOut = Math.abs(lx - outX);
+      if (dIn <= 10 && dIn <= dOut) return 'in';
+      if (dOut <= 10) return 'out';
+      return '';
+    };
+    if (i === 0) {
+      jog.addEventListener('pointermove', (ev) => {
+        if (jog.classList.contains('dragging')) return;
+        jog.classList.toggle('on-loop-edge', !!hitJogLoopEdge(ev));
+      });
+      jog.addEventListener('pointerleave', () => jog.classList.remove('on-loop-edge'));
+    }
     jog.addEventListener('pointerdown', (e) => {
       if (e.button !== 0 || !sedOpen()) return;
       e.preventDefault();
+      const edge = hitJogLoopEdge(e);
+      if (edge) {
+        const dur = sed.main.pb.duration || 0;
+        const r = jog.getBoundingClientRect();
+        const pps = r.width / sed.span;
+        const x0 = sed.main.pb.time - sed.span / 2;
+        const minGap = Math.max(0.1, 2 / sedFps(sed.main));
+        try { jog.setPointerCapture(e.pointerId); } catch {}
+        const moveEdge = (ev) => {
+          const tAt = clamp(x0 + (ev.clientX - r.left) / pps, 0, dur || Infinity);
+          if (edge === 'in') sed.loop.inT = clamp(tAt, 0, Math.max(0, sed.loop.outT - minGap));
+          else sed.loop.outT = clamp(tAt, Math.min(dur || Infinity, sed.loop.inT + minGap), dur || Infinity);
+          sed.loop.on = true;
+          sedUpdateLoopUi();
+        };
+        const upEdge = () => {
+          jog.removeEventListener('pointermove', moveEdge);
+          jog.removeEventListener('pointerup', upEdge);
+          jog.removeEventListener('pointercancel', upEdge);
+          jog.removeEventListener('lostpointercapture', upEdge);
+        };
+        jog.addEventListener('pointermove', moveEdge);
+        jog.addEventListener('pointerup', upEdge);
+        jog.addEventListener('pointercancel', upEdge);
+        jog.addEventListener('lostpointercapture', upEdge);
+        return;
+      }
       const t = sedTile(i), x0 = e.clientX, t0 = t.pb.time, pps = jog.clientWidth / sed.span;
       let moved = false;
       t.pb.pause();
@@ -1608,8 +1730,146 @@ const sedTC = (t, time) => `${Frames.timecode(time, sedFps(t))}`;
   }
 })();
 sedQ('.sed-done').addEventListener('click', () => closeSyncEditor(false));
+sedQ('.sed-view-mode').addEventListener('click', (e) => {
+  const btn = e.target.closest('button[data-sed-mode]');
+  if (btn) sedSetMode(btn.dataset.sedMode);
+});
+sedQ('.sed-cmp-flip-btn').addEventListener('click', (e) => { e.stopPropagation(); sedToggleFlip(); });
+sedQ('.sed-cmp').addEventListener('click', (e) => {
+  if (!sedOpen() || sed.mode !== 'flip') return;
+  if (e.target.closest('button')) return;
+  sedToggleFlip();
+});
+sedQ('.sed-cmp').addEventListener('wheel', (e) => {
+  if (!sedOpen()) return;
+  e.preventDefault();
+  if (e.ctrlKey) { sed.span = clamp(sed.span * (e.deltaY > 0 ? 1.25 : 0.8), 2, 60); return; }
+  sedStep(sedTile(sed.active), (e.deltaY > 0 ? 1 : -1) * (e.shiftKey ? 10 : 1));
+}, { passive: false });
+sedQ('.sed-cmp-wipe').addEventListener('pointerdown', (e) => {
+  if (e.button !== 0 || !sedOpen()) return;
+  e.preventDefault();
+  e.stopPropagation();
+  const stage = sedQ('.sed-cmp');
+  const wipeEl = e.currentTarget;
+  try { wipeEl.setPointerCapture(e.pointerId); } catch {}
+  const update = (ev) => {
+    const r = stage.getBoundingClientRect();
+    if (!r.width) return;
+    sed.wipe = clamp((ev.clientX - r.left) / r.width * 100, 0, 100);
+    stage.style.setProperty('--wipe', sed.wipe + '%');
+  };
+  update(e);
+  const up = () => {
+    wipeEl.removeEventListener('pointermove', update);
+    wipeEl.removeEventListener('pointerup', up);
+    wipeEl.removeEventListener('pointercancel', up);
+    wipeEl.removeEventListener('lostpointercapture', up);
+  };
+  wipeEl.addEventListener('pointermove', update);
+  wipeEl.addEventListener('pointerup', up);
+  wipeEl.addEventListener('pointercancel', up);
+  wipeEl.addEventListener('lostpointercapture', up);
+});
 sedQ('.sed-match').addEventListener('click', () => sedMatch());
 sedQ('.sed-both').addEventListener('click', () => sedPlayBoth());
+sedQ('.sed-loop-toggle').addEventListener('click', () => sedToggleLoop());
+sedQ('.sed-loop-in').addEventListener('click', () => sedSetLoopIn());
+sedQ('.sed-loop-out').addEventListener('click', () => sedSetLoopOut());
+(function wireSedMasterPlayhead() {
+  const master = sedQ('.sed-master');
+  const track = sedQ('.sed-master-track');
+  const mLoop = sedQ('.sed-master-loop');
+  if (!master || !track) return;
+  if (mLoop) {
+    const startMLoopDrag = (kind, e) => {
+      if (e.button !== 0 || !sedOpen()) return;
+      e.preventDefault(); e.stopPropagation();
+      sedEnsureLoopRange();
+      const dur = sed.main.pb.duration || 0;
+      if (!dur) return;
+      const r = track.getBoundingClientRect();
+      const x0 = e.clientX;
+      const in0 = sed.loop.inT, out0 = sed.loop.outT;
+      const minGap = Math.max(0.1, 2 / sedFps(sed.main));
+      const useSync = !sedDirty() && !!(sed.g && sed.g.sync && sed.f && sed.f.sync);
+      const m0 = sed.main.pb.time, f0 = sed.f.pb.time;
+      const target = e.currentTarget;
+      try { target.setPointerCapture(e.pointerId); } catch {}
+      const move = (ev) => {
+        const tAt = clamp((ev.clientX - r.left) / r.width, 0, 1) * dur;
+        if (kind === 'in') {
+          sed.loop.inT = clamp(tAt, 0, Math.max(0, sed.loop.outT - minGap));
+          if (sed.main.pb.paused) sedMasterSeekTo(sed.loop.inT, { useSync, m0, f0 });
+        } else if (kind === 'out') {
+          sed.loop.outT = clamp(tAt, Math.min(dur, sed.loop.inT + minGap), dur);
+          if (sed.main.pb.paused) sedMasterSeekTo(sed.loop.outT, { useSync, m0, f0 });
+        } else {
+          const dt = ((ev.clientX - x0) / r.width) * dur;
+          const len = out0 - in0;
+          const nextIn = clamp(in0 + dt, 0, Math.max(0, dur - len));
+          sed.loop.inT = nextIn;
+          sed.loop.outT = nextIn + len;
+        }
+        sed.loop.on = true;
+        sedUpdateLoopUi();
+      };
+      const up = () => {
+        target.removeEventListener('pointermove', move);
+        target.removeEventListener('pointerup', up);
+        target.removeEventListener('pointercancel', up);
+        target.removeEventListener('lostpointercapture', up);
+      };
+      target.addEventListener('pointermove', move);
+      target.addEventListener('pointerup', up);
+      target.addEventListener('pointercancel', up);
+      target.addEventListener('lostpointercapture', up);
+    };
+    mLoop.querySelector('.sed-loop-h.in').addEventListener('pointerdown', (e) => startMLoopDrag('in', e));
+    mLoop.querySelector('.sed-loop-h.out').addEventListener('pointerdown', (e) => startMLoopDrag('out', e));
+    mLoop.addEventListener('pointerdown', (e) => {
+      if (e.target.closest('.sed-loop-h')) return;
+      if (!e.shiftKey) return; // normal click/drag scrubs the Master Playhead even inside the loop; Shift+drag slides the loop
+      startMLoopDrag('move', e);
+    });
+  }
+  track.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0 || !sedOpen()) return;
+    if (e.target.closest('.sed-loop-h')) return;
+    if (e.shiftKey && e.target.closest('.sed-master-loop')) return;
+    e.preventDefault();
+    const dur = sed.main.pb.duration || 0;
+    if (!dur) return;
+    const r = track.getBoundingClientRect();
+    const useSync = !sedDirty() && !!(sed.g && sed.g.sync && sed.f && sed.f.sync);
+    const m0 = sed.main.pb.time, f0 = sed.f.pb.time;
+    sed.main.pb.pause(); sed.f.pb.pause();
+    const go = (ev) => {
+      const targetT = clamp((ev.clientX - r.left) / r.width, 0, 1) * dur;
+      sedMasterSeekTo(targetT, { useSync, m0, f0 });
+    };
+    go(e);
+    try { track.setPointerCapture(e.pointerId); } catch {}
+    const up = () => {
+      track.removeEventListener('pointermove', go);
+      track.removeEventListener('pointerup', up);
+      track.removeEventListener('pointercancel', up);
+      track.removeEventListener('lostpointercapture', up);
+    };
+    track.addEventListener('pointermove', go);
+    track.addEventListener('pointerup', up);
+    track.addEventListener('pointercancel', up);
+    track.addEventListener('lostpointercapture', up);
+  });
+  master.addEventListener('wheel', (e) => {
+    if (!sedOpen()) return;
+    e.preventDefault();
+    sedStepBoth((e.deltaY > 0 ? 1 : -1) * (e.shiftKey ? 10 : 1));
+  }, { passive: false });
+  for (const b of master.querySelectorAll('[data-mstep]')) {
+    b.addEventListener('click', (e) => sedStepBoth(Number(b.dataset.mstep) * (e.shiftKey ? 10 : 1)));
+  }
+})();
 sedQ('.sed-add').addEventListener('click', () => sedSyncHere());
 sedQ('.sed-prev').addEventListener('click', () => sedGoPoint(-1));
 sedQ('.sed-next').addEventListener('click', () => sedGoPoint(1));
@@ -1627,9 +1887,12 @@ function openSyncEditor(g) {
   hpReset();
   const main = ms.includes(mainOf(g)) ? mainOf(g) : ms[0];
   sed.g = g; sed.main = main; sed.f = ms.find((t) => t !== main); sed.active = 1; sed.drawn = [null, null];
+  sed.mode = 'split'; sed.wipe = 50; sed.showA = true; sed.playFollowsSync = false;
+  sed.loop = { on: false, inT: null, outT: null };
   startLining(g, true);
   sedQ('.sed-ask').hidden = true;
-  sedAttach();
+  sedSetMode('split');
+  sedUpdateLoopUi();
   sed.saved = sedOffset();
   sed.el.hidden = false;
   sedMsg(g.sync ? '' : 'Put both on the same frame, then ◆ Sync here.');
@@ -1641,8 +1904,56 @@ function openSyncEditor(g) {
   logUi('info', 'sync editor', { group: g.id, main: tileName(main), other: tileName(sed.f) });
 }
 function sedAttach() {
-  sed.el.querySelectorAll('.sed-pane')[0].querySelector('.sed-media').appendChild(sed.main.mediaEl);
-  sed.el.querySelectorAll('.sed-pane')[1].querySelector('.sed-media').appendChild(sed.f.mediaEl);
+  if (!sed.main || !sed.f) return;
+  if (sed.mode === 'wipe' || sed.mode === 'flip') {
+    sedQ('.sed-cmp-a').appendChild(sed.main.mediaEl);
+    sedQ('.sed-cmp-b').appendChild(sed.f.mediaEl);
+  } else {
+    sed.el.querySelectorAll('.sed-pane')[0].querySelector('.sed-media').appendChild(sed.main.mediaEl);
+    sed.el.querySelectorAll('.sed-pane')[1].querySelector('.sed-media').appendChild(sed.f.mediaEl);
+  }
+}
+function sedSyncCompareUi() {
+  const cmpBox = sedQ('.sed-cmp');
+  const isCmp = sed.mode === 'wipe' || sed.mode === 'flip';
+  cmpBox.hidden = !isCmp;
+  cmpBox.style.setProperty('--wipe', sed.wipe + '%');
+  sed.el.classList.toggle('sed-mode-wipe', sed.mode === 'wipe');
+  sed.el.classList.toggle('sed-mode-flip', sed.mode === 'flip');
+  sed.el.classList.toggle('sed-flip-a', sed.mode === 'flip' && sed.showA);
+  for (const b of sedQ('.sed-view-mode').querySelectorAll('button[data-sed-mode]')) {
+    b.classList.toggle('active', b.dataset.sedMode === sed.mode);
+  }
+  const flipBtn = sedQ('.sed-cmp-flip-btn');
+  flipBtn.hidden = sed.mode !== 'flip';
+  if (sed.mode === 'flip') {
+    flipBtn.textContent = sed.showA ? 'Showing A (Main) — Flip (F)' : 'Showing B (Other) — Flip (F)';
+  }
+  if (sed.main && sed.f) {
+    sedQ('.sed-cmp-label-a').textContent = `A · ${tileName(sed.main)}`;
+    sedQ('.sed-cmp-label-b').textContent = `B · ${tileName(sed.f)}`;
+  }
+}
+function sedSetMode(mode) {
+  sed.mode = (mode === 'wipe' || mode === 'flip') ? mode : 'split';
+  sedSyncCompareUi();
+  if (sedOpen()) {
+    sedAttach();
+    sed.drawn = [null, null];
+  }
+}
+function sedCycleMode() {
+  const order = ['split', 'wipe', 'flip'];
+  sedSetMode(order[(order.indexOf(sed.mode) + 1) % order.length]);
+}
+function sedToggleFlip() {
+  if (sed.mode !== 'flip') {
+    sed.showA = false;
+    sedSetMode('flip');
+    return;
+  }
+  sed.showA = !sed.showA;
+  sedSyncCompareUi();
 }
 function sedDetach(t) { if (t && t.mediaEl && t.el && t.mediaEl.parentElement !== t.el) t.el.insertBefore(t.mediaEl, t.el.firstChild); }
 // lined up differently from their sync, and not kept yet
@@ -1655,7 +1966,9 @@ function closeSyncEditor(force) {
   if (!sedOpen()) return;
   if (!force && sedDirty()) { sedQ('.sed-ask').hidden = false; return; }
   const g = sed.g, main = sed.main;
-  for (const t of [sed.main, sed.f]) { t.pb.pause(); sedDetach(t); }
+  for (const t of [sed.main, sed.f]) { t.pb.pause(); if (!t.pb.web) t.pb.rate = g.rate || 1; sedDetach(t); }
+  sed.playFollowsSync = false;
+  sed.mode = 'split'; sed.showA = true; sedSyncCompareUi();
   sed.el.hidden = true;
   sedQ('.sed-ask').hidden = true;
   cancelAnimationFrame(sed.raf);
@@ -1673,6 +1986,8 @@ function sedActivate(i) {
   for (const p of sed.el.querySelectorAll('.sed-pane')) p.classList.toggle('active', Number(p.dataset.i) === i);
 }
 function sedSeek(t, time) {
+  sed.playFollowsSync = false;
+  if (sed.f && sed.f.pb && !sed.f.pb.web && sed.g) sed.f.pb.rate = sed.g.rate || 1;
   const d = t.pb.duration || 0;
   t.pb.time = clamp(PicSync.onFrame(Math.max(0, time), sedFps(t)), 0, d ? Math.max(0, d - 0.5 / sedFps(t)) : Infinity);
 }
@@ -1682,11 +1997,150 @@ function sedStep(t, n) {
   const fps = sedFps(t);
   sedSeek(t, (Frames.toFrame(t.pb.time, fps) + n + 0.5) / fps);
 }
-function sedPlay(t) { if (t.pb.paused) t.pb.play(); else t.pb.pause(); }
-// both from where they are, to check them by eye and ear (not linked: each on its own clock)
+function sedMasterSeekTo(targetMainT, { useSync = false, m0 = 0, f0 = 0 } = {}) {
+  if (!sedOpen()) return;
+  sedSeek(sed.main, targetMainT);
+  if (useSync && sed.g && sed.g.sync && sed.f && sed.f.sync) {
+    const expectedF = Groups.at(memberEntry(sed.f), Groups.toGroup(memberEntry(sed.main), sed.main.pb.time));
+    sedSeek(sed.f, expectedF);
+    sed.saved = sedOffset();
+  } else {
+    sedSeek(sed.f, Math.max(0, f0 + (sed.main.pb.time - m0)));
+  }
+}
+function sedStepBoth(n) {
+  if (!sedOpen()) return;
+  const useSync = !sedDirty() && !!(sed.g && sed.g.sync && sed.f && sed.f.sync);
+  const m0 = sed.main.pb.time, f0 = sed.f.pb.time;
+  sed.main.pb.pause(); sed.f.pb.pause();
+  const fps = sedFps(sed.main);
+  const nextMain = (Frames.toFrame(m0, fps) + n + 0.5) / fps;
+  sedMasterSeekTo(nextMain, { useSync, m0, f0 });
+}
+function sedPlay(t) {
+  sed.playFollowsSync = false;
+  if (sed.f && sed.f.pb && !sed.f.pb.web && sed.g) sed.f.pb.rate = sed.g.rate || 1;
+  if (t.pb.paused) t.pb.play(); else t.pb.pause();
+}
+// both from where they are, to check them by eye and ear: follows sync points when on sync,
+// or keeps your unsaved offset while testing a nudge before ◆ Sync here
 function sedPlayBoth() {
   const any = !sed.main.pb.paused || !sed.f.pb.paused;
-  for (const t of [sed.main, sed.f]) { if (any) t.pb.pause(); else t.pb.play(); }
+  if (any) {
+    sed.playFollowsSync = false;
+    for (const t of [sed.main, sed.f]) {
+      t.pb.pause();
+      if (!t.pb.web && sed.g) t.pb.rate = sed.g.rate || 1;
+    }
+    return;
+  }
+  const hasSync = !!(sed.g && sed.g.sync && sed.f && sed.f.sync && !sedDirty());
+  if (sed.loop.on && sed.loop.inT !== null && sed.loop.outT !== null && sed.loop.outT > sed.loop.inT + 0.05) {
+    const curM = sed.main.pb.time;
+    if (curM < sed.loop.inT - 0.04 || curM >= sed.loop.outT - 0.04) {
+      if (hasSync) {
+        sedMasterSeekTo(sed.loop.inT, { useSync: true });
+      } else {
+        const delta = sed.loop.inT - curM;
+        sedSeek(sed.main, sed.loop.inT);
+        sedSeek(sed.f, Math.max(0, sed.f.pb.time + delta));
+      }
+    }
+  }
+  sed.playFollowsSync = hasSync;
+  sed.main.pb.play();
+  if (hasSync) {
+    const gt = Groups.toGroup(memberEntry(sed.main), sed.main.pb.time);
+    const fm = memberEntry(sed.f);
+    if (Groups.plays(fm, gt)) sed.f.pb.play();
+  } else {
+    sed.f.pb.play();
+  }
+}
+function sedEnsureLoopRange() {
+  if (!sedOpen()) return;
+  const dur = sed.main.pb.duration || 0;
+  const minGap = Math.max(0.1, 2 / sedFps(sed.main));
+  if (sed.loop.inT === null || sed.loop.outT === null || sed.loop.outT <= sed.loop.inT + minGap) {
+    const now = sed.main.pb.time || 0;
+    const inT = Math.max(0, now - 1.5);
+    const outT = dur > 0 ? Math.min(dur, Math.max(inT + minGap, now + 2.5)) : inT + 4;
+    sed.loop.inT = Math.min(inT, Math.max(0, outT - minGap));
+    sed.loop.outT = outT;
+  }
+}
+function sedUpdateLoopUi() {
+  const btn = sedQ('.sed-loop-toggle');
+  if (!btn) return;
+  const hasRange = sed.loop.inT !== null && sed.loop.outT !== null && sed.loop.outT > sed.loop.inT;
+  btn.classList.toggle('on', !!sed.loop.on);
+  btn.textContent = sed.loop.on && hasRange ? `🔁 Loop ${(sed.loop.outT - sed.loop.inT).toFixed(1)}s` : '🔁 Loop';
+  const panes = sed.el.querySelectorAll('.sed-pane');
+  if (panes.length === 2 && sed.main && sed.f) {
+    const d0 = sed.main.pb.duration || 0;
+    const b0 = panes[0].querySelector('.sed-over-loop');
+    const mb = sedQ('.sed-master-loop');
+    for (const bar of [b0, mb]) {
+      if (!bar) continue;
+      if (hasRange && d0 > 0) {
+        bar.hidden = false;
+        bar.classList.toggle('is-off', !sed.loop.on);
+        bar.style.left = clamp(sed.loop.inT / d0 * 100, 0, 100) + '%';
+        bar.style.width = clamp((sed.loop.outT - sed.loop.inT) / d0 * 100, 0.5, 100) + '%';
+      } else bar.hidden = true;
+    }
+    const d1 = sed.f.pb.duration || 0;
+    const b1 = panes[1].querySelector('.sed-over-loop');
+    if (b1) {
+      if (hasRange && d1 > 0) {
+        const off = sedOffset();
+        const fIn = clamp(sed.loop.inT - off, 0, d1);
+        const fOut = clamp(sed.loop.outT - off, 0, d1);
+        if (fOut > fIn + 0.02) {
+          b1.hidden = false;
+          b1.classList.add('is-mirror');
+          b1.classList.toggle('is-off', !sed.loop.on);
+          b1.style.left = (fIn / d1 * 100) + '%';
+          b1.style.width = Math.max(0.5, (fOut - fIn) / d1 * 100) + '%';
+        } else b1.hidden = true;
+      } else b1.hidden = true;
+    }
+  }
+  sed.drawn = [null, null];
+}
+function sedToggleLoop() {
+  if (!sedOpen()) return;
+  if (!sed.loop.on) {
+    sedEnsureLoopRange();
+    sed.loop.on = true;
+  } else {
+    sed.loop.on = false;
+  }
+  sedUpdateLoopUi();
+}
+function sedSetLoopIn() {
+  if (!sedOpen()) return;
+  const dur = sed.main.pb.duration || 0;
+  const minGap = Math.max(0.1, 2 / sedFps(sed.main));
+  const cur = sed.main.pb.time || 0;
+  sed.loop.inT = dur > 0 ? clamp(cur, 0, Math.max(0, dur - minGap)) : Math.max(0, cur);
+  if (sed.loop.outT === null || sed.loop.outT <= sed.loop.inT + minGap) {
+    sed.loop.outT = dur > 0 ? Math.min(dur, sed.loop.inT + 3) : sed.loop.inT + 3;
+  }
+  sed.loop.on = true;
+  sedUpdateLoopUi();
+}
+function sedSetLoopOut() {
+  if (!sedOpen()) return;
+  const dur = sed.main.pb.duration || 0;
+  const minGap = Math.max(0.1, 2 / sedFps(sed.main));
+  const cur = sed.main.pb.time || 0;
+  sed.loop.outT = dur > 0 ? clamp(cur, minGap, dur) : Math.max(minGap, cur);
+  if (sed.loop.inT === null || sed.loop.inT >= sed.loop.outT - minGap) {
+    sed.loop.inT = Math.max(0, sed.loop.outT - 3);
+  }
+  sed.loop.on = true;
+  sedUpdateLoopUi();
 }
 function sedMsg(text, ms = 0) {
   const el = sedQ('.sed-msg');
@@ -1744,6 +2198,17 @@ function sedFill() {
   sedQ('.sed-prev').disabled = sedQ('.sed-next').disabled = !pts.length;
   sedQ('.sed-match').disabled = sed.busy || !sedLocal(sed.main) || !sedLocal(sed.f);
   sedQ('.sed-match').title = sedLocal(sed.main) && sedLocal(sed.f) ? `Line ${tileName(sed.f)} up with ${tileName(sed.main)} where it is: by sound to get close, then by picture to land on the frame (M)` : 'Matching needs two video files on this PC';
+  const mPts = sedQ('.sed-master-pts');
+  if (mPts && sed.main) {
+    mPts.textContent = '';
+    const d0 = sed.main.pb.duration || 0;
+    if (d0) for (const pt of sedPoints()) {
+      const tt = Groups.at(memberEntry(sed.main), pt.g);
+      const m = document.createElement('i'); m.style.left = (tt / d0 * 100) + '%'; mPts.appendChild(m);
+    }
+  }
+  sedSyncCompareUi();
+  sedUpdateLoopUi();
 }
 // where the sync puts the other one for the main video's frame (null while not synced)
 function sedExpected() {
@@ -1825,8 +2290,8 @@ function sedKey(e) {
   if (ctrl && key === 'y') { e.preventDefault(); redo(); sedFill(); return; }
   if (ctrl) return;
   const t = sedTile(sed.active);
-  if (e.key === 'ArrowLeft' || e.key === ',') { e.preventDefault(); sedStep(t, e.shiftKey ? -10 : -1); return; }
-  if (e.key === 'ArrowRight' || e.key === '.') { e.preventDefault(); sedStep(t, e.shiftKey ? 10 : 1); return; }
+  if (e.key === 'ArrowLeft' || e.key === ',') { e.preventDefault(); const n = e.shiftKey ? -10 : -1; if (e.altKey) sedStepBoth(n); else sedStep(t, n); return; }
+  if (e.key === 'ArrowRight' || e.key === '.') { e.preventDefault(); const n = e.shiftKey ? 10 : 1; if (e.altKey) sedStepBoth(n); else sedStep(t, n); return; }
   if (e.key === 'Tab' || e.key === 'ArrowUp' || e.key === 'ArrowDown') { e.preventDefault(); sedActivate(1 - sed.active); return; }
   // if (e.code === 'Space') { e.preventDefault(); if (e.shiftKey) sedPlayBoth(); else sedPlay(t); return; }
   if (e.code === 'Space') { e.preventDefault(); if (e.shiftKey) sedPlay(t); else sedPlayBoth(); return; }
@@ -1834,17 +2299,85 @@ function sedKey(e) {
   if (key === 'l') { e.preventDefault(); t.pb.play(); return; }
   if (key === 'j') { e.preventDefault(); t.pb.pause(); sedSeek(t, t.pb.time - 1); return; }
   if (key === 'm') { e.preventDefault(); sedMatch(); return; }
+  if (key === 'c') { e.preventDefault(); sedCycleMode(); return; }
+  if (key === 'f') { e.preventDefault(); sedToggleFlip(); return; }
+  if (key === 'r') { e.preventDefault(); sedToggleLoop(); return; }
+  if (key === 'i') { e.preventDefault(); sedSetLoopIn(); return; }
+  if (key === 'o') { e.preventDefault(); sedSetLoopOut(); return; }
   if (key === 'p') { e.preventDefault(); sedPlayBoth(); return; }
   if (key === 'g') { e.preventDefault(); sedToSync(); return; }
   if (e.key === 'Enter') { e.preventDefault(); sedSyncHere(); return; }
 }
 
-// every frame while it is open: the readouts, and each strip when its video moved
+// every frame while it is open: the readouts, loop wrap, and each strip when its video moved
 function sedFrame() {
   if (!sedOpen()) return;
   sed.raf = requestAnimationFrame(sedFrame);
+  // Live sync-point playback inside the Sync Editor when playing both on sync (smooth warped rate + drift lock)
+  if (sed.playFollowsSync && !sed.main.pb.paused && sed.g && sed.g.sync && sed.f && sed.f.sync) {
+    const gt = Groups.toGroup(memberEntry(sed.main), sed.main.pb.time);
+    const fm = memberEntry(sed.f);
+    const want = Groups.at(fm, gt);
+    const inside = Groups.plays(fm, gt);
+    const wantRate = clamp((sed.g.rate || 1) * Groups.rateAt(fm, gt), 0.25, 4);
+    if (!sed.f.pb.web && Math.abs((sed.f.pb.rate || 1) - wantRate) > 0.002) sed.f.pb.rate = wantRate;
+    if (inside && sed.f.pb.paused) sed.f.pb.play();
+    if (!inside && !sed.f.pb.paused) sed.f.pb.pause();
+    const baseDrift = (fm.points && fm.points.length > 1) ? 0.045 : Groups.DRIFT;
+    const slack = Math.max(baseDrift, sed.f.pb.frameSlack || 0, sed.main.pb.frameSlack || 0);
+    if (!sed.f.pb.settling && Math.abs(sed.f.pb.time - want) > slack) sed.f.pb.time = want;
+    sed.saved = sedOffset();
+  }
+  // Active IN/OUT loop wrap while playing (preserves sync points or current Main <-> Other offset!)
+  if (sed.loop.on && sed.loop.inT !== null && sed.loop.outT !== null && sed.loop.outT > sed.loop.inT + 0.05) {
+    const mPlaying = !sed.main.pb.paused;
+    const fPlaying = !sed.f.pb.paused;
+    if (mPlaying && (sed.main.pb.time >= sed.loop.outT || sed.main.pb.ended)) {
+      const off = sed.main.pb.time - sed.f.pb.time;
+      sed.main.pb.time = sed.loop.inT;
+      if (sed.main.pb.ended) sed.main.pb.play();
+      if (sed.playFollowsSync && sed.g && sed.g.sync && sed.f && sed.f.sync) {
+        const gtIn = Groups.toGroup(memberEntry(sed.main), sed.loop.inT);
+        const fm = memberEntry(sed.f);
+        sed.f.pb.time = Groups.at(fm, gtIn);
+        if (Groups.plays(fm, gtIn) && sed.f.pb.paused) sed.f.pb.play();
+        sed.saved = sedOffset();
+      } else if (fPlaying || sed.f.pb.ended) {
+        const d1 = sed.f.pb.duration || Infinity;
+        sed.f.pb.time = clamp(sed.loop.inT - off, 0, Math.max(0, d1 - 0.02));
+        if (sed.f.pb.ended) sed.f.pb.play();
+      }
+    } else if (!mPlaying && fPlaying) {
+      const fIn = Math.max(0, sed.loop.inT - sed.saved);
+      const fOut = Math.max(fIn + 0.05, sed.loop.outT - sed.saved);
+      if (sed.f.pb.time >= fOut || sed.f.pb.ended) {
+        sed.f.pb.time = fIn;
+        if (sed.f.pb.ended) sed.f.pb.play();
+      }
+    }
+  }
   const panes = sed.el.querySelectorAll('.sed-pane');
   const expected = sed.g.sync && sed.f.sync ? Groups.at(memberEntry(sed.f), Groups.toGroup(memberEntry(sed.main), sed.main.pb.time)) : null;
+  const loopKey = sed.loop.inT !== null && sed.loop.outT !== null
+    ? `${sed.loop.on ? 1 : 0}:${sed.loop.inT.toFixed(3)}:${sed.loop.outT.toFixed(3)}:${sedOffset().toFixed(3)}`
+    : '';
+  // Keep Other's mirrored loop band in sync if the offset changed
+  if (loopKey && panes[1]) {
+    const d1 = sed.f.pb.duration || 0;
+    const b1 = panes[1].querySelector('.sed-over-loop');
+    if (b1 && d1 > 0) {
+      const off = sedOffset();
+      const fIn = clamp(sed.loop.inT - off, 0, d1);
+      const fOut = clamp(sed.loop.outT - off, 0, d1);
+      if (fOut > fIn + 0.02) {
+        b1.hidden = false;
+        b1.classList.add('is-mirror');
+        b1.classList.toggle('is-off', !sed.loop.on);
+        b1.style.left = (fIn / d1 * 100) + '%';
+        b1.style.width = Math.max(0.5, (fOut - fIn) / d1 * 100) + '%';
+      } else b1.hidden = true;
+    }
+  }
   [sed.main, sed.f].forEach((t, i) => {
     const p = panes[i], fps = sedFps(t), time = t.pb.time;
     p.querySelector('.sed-tc').textContent = sedTC(t, time);
@@ -1862,12 +2395,17 @@ function sedFrame() {
       }
     } else del.textContent = '';
     const cv = p.querySelector('.sed-jog');
-    const key = `${time.toFixed(4)}|${cv.clientWidth}|${cv.clientHeight}|${sed.span}|${sedWaveKey(t)}|${sedPoints().length}`;
+    const key = `${time.toFixed(4)}|${cv.clientWidth}|${cv.clientHeight}|${sed.span}|${sedWaveKey(t)}|${sedPoints().length}|${loopKey}`;
     if (sed.drawn[i] !== key) { sed.drawn[i] = key; sedDrawJog(t, cv, i); }
     sedWantWave(t);
   });
   sedQ('.sed-both').textContent = !sed.main.pb.paused || !sed.f.pb.paused ? '❚❚ Pause both' : '▶ Play both';
   sedQ('.sed-add').classList.toggle('pulse', sedDirty());
+  const mHead = sedQ('.sed-master-head');
+  const mTime = sedQ('.sed-master-time');
+  const md = sed.main.pb.duration || 0;
+  if (mHead) mHead.style.left = md ? (clamp(sed.main.pb.time / md, 0, 1) * 100) + '%' : '0';
+  if (mTime) mTime.textContent = `${sedTC(sed.main, sed.main.pb.time)} / ${sedTC(sed.main, md)}`;
 }
 // its sound around where it is, for the strip (fetched in 20 s pieces, peaks every 10 ms)
 function sedWaveKey(t) { const w = sed.wave.get(t); return w ? w.start + ':' + (w.peaks ? w.peaks.length : 'x') : ''; }
@@ -1929,6 +2467,35 @@ function sedDrawJog(t, cv, i) {
     const x = X(tt);
     if (x < -6 || x > w + 6) continue;
     c.beginPath(); c.moveTo(x, h - 12); c.lineTo(x + 5, h - 6); c.lineTo(x, h); c.lineTo(x - 5, h - 6); c.closePath(); c.fill();
+  }
+  // IN / OUT loop range + bars
+  if (sed.loop.inT !== null && sed.loop.outT !== null && sed.loop.outT > sed.loop.inT) {
+    const off = i === 0 ? 0 : sedOffset();
+    const lIn = sed.loop.inT - off;
+    const lOut = sed.loop.outT - off;
+    const ix = X(lIn), ox = X(lOut);
+    const alpha = sed.loop.on ? 1 : 0.35;
+    if (ox > 0 && ix < w) {
+      const rx0 = Math.max(0, ix), rx1 = Math.min(w, ox);
+      c.fillStyle = `rgba(45, 212, 191, ${0.15 * alpha})`;
+      c.fillRect(rx0, 0, rx1 - rx0, h);
+    }
+    const barCol = `rgba(45, 212, 191, ${0.95 * alpha})`;
+    c.fillStyle = barCol;
+    c.font = 'bold 9px system-ui, sans-serif';
+    if (ix >= -4 && ix <= w + 4) {
+      c.fillRect(Math.round(ix) - 1, 0, 2.5, h);
+      c.fillRect(Math.round(ix), h - 13, 16, 13);
+      c.fillStyle = '#0b0b0e';
+      c.fillText('IN', Math.round(ix) + 3, h - 3);
+      c.fillStyle = barCol;
+    }
+    if (ox >= -4 && ox <= w + 4) {
+      c.fillRect(Math.round(ox) - 1, 0, 2.5, h);
+      c.fillRect(Math.round(ox) - 24, h - 13, 24, 13);
+      c.fillStyle = '#0b0b0e';
+      c.fillText('OUT', Math.round(ox) - 22, h - 3);
+    }
   }
   // where it is
   c.fillStyle = '#ffffff'; c.fillRect(Math.round(w / 2), 0, 1.5, h);
@@ -2619,9 +3186,26 @@ function showGuideH(canvasY) {
   guideH.hidden = false;
 }
 
+// If rect's center sits inside a calendar's day grid, return { calTile, cell } so drag snapping
+// stays calm and local to that day instead of tripping on distant tiles across the whole board.
+function calendarCellUnderRect(rect, exclude) {
+  if (!rect || typeof Calendar === 'undefined') return null;
+  const cx = rect.x + rect.w / 2;
+  const cy = rect.y + rect.h / 2;
+  for (let i = tiles.length - 1; i >= 0; i--) {
+    const t = tiles[i];
+    if (!t || !t.calendar || !t.board || (exclude && exclude.has(t))) continue;
+    const cell = Calendar.cellAt(t.calendar, t.board, cx, cy);
+    if (cell) return { calTile: t, cell };
+  }
+  return null;
+}
+
 // Given a proposed rect for the moving group, return the snapped x/y.
 function snapRect(rect, exclude) {
-  const th = SNAP_PX / board.zoom;
+  const movingCalendarOrFrame = [...exclude].some((t) => t && (t.calendar || t.frame));
+  const calCtx = movingCalendarOrFrame ? null : calendarCellUnderRect(rect, exclude);
+  const th = (calCtx ? 4 : SNAP_PX) / board.zoom;
   const g = LINK_GAP;
   const L = rect.x, R = rect.x + rect.w, T = rect.y, Bm = rect.y + rect.h;
   // the nearest edge within reach among some tiles, each way
@@ -2654,7 +3238,20 @@ function snapRect(rect, exclude) {
     }
     return { bestX, bestY };
   };
-  const others = tiles.filter((t) => t.board && !exclude.has(t));
+  let others;
+  if (calCtx) {
+    // Inside a calendar day box: only gently align with sibling items in the same day cell,
+    // never tripping on distant images/notes/frames scattered across the rest of the board.
+    const c = calCtx.cell;
+    others = tiles.filter((t) => {
+      if (!t.board || exclude.has(t) || t.calendar || t.frame) return false;
+      const tcx = t.board.x + t.board.w / 2;
+      const tcy = t.board.y + t.board.h / 2;
+      return tcx >= c.x && tcx <= c.x + c.w && tcy >= c.y && tcy <= c.y + c.h;
+    });
+  } else {
+    others = tiles.filter((t) => t.board && !exclude.has(t));
+  }
   // lines are guides: one within reach wins over any tile's edge (2026-11-10: a caption under a
   // picture used to win, and the picture never stopped at the divider)
   const byLines = scan(others.filter((t) => t.type === 'line'));
@@ -3031,16 +3628,17 @@ function attachTileDrag(tile) {
     if (!selection.has(tile)) selectOnly(tile);
     showRowMenu(e, lockedMenuItems(tile));
   }, true);
-  el.addEventListener('pointerdown', (e) => {
+  const onTilePointerDown = (e, fromNearHit = false) => {
     tile.guard.pointerDown(); // a fresh press: whatever click the last drag was waiting for never came
     if (!isBoard() || e.button !== 0 || !tile.board) return;
-    if (e.target.closest('.handle, input, button, select')) return;
+    if (!fromNearHit && e.target.closest('.handle, input, button, select')) return;
     if (tile.locked && !IS_VIEW) return; // a press on a locked tile is a press on the board: grid's pointerdown draws the lasso
     if (tile.frame && !IS_VIEW && !e.target.closest('.frame-title')) return; // inside a frame too (its title moves it)
     if (tile.calendar && !IS_VIEW && !e.target.closest('.cal-head')) return; // inside a calendar too (its header moves it)
-    if (tile.editing && e.target.closest('.text-body')) return; // put the caret, don't drag the tile
-    if (e.target.closest('.lt-ed, .lt-grip')) return; // (a bookmark block's cell being typed in, or a column divider, too)
-    if (e.target.closest('.td-edit[contenteditable="plaintext-only"]')) return; // (and a to-do list's words)
+    if (!fromNearHit && tile.editing && e.target.closest('.text-body')) return; // put the caret, don't drag the tile
+    if (!fromNearHit && e.target.closest('.lt-ed, .lt-grip')) return; // (a bookmark block's cell being typed in, or a column divider, too)
+    if (!fromNearHit && e.target.closest('.td-edit[contenteditable="plaintext-only"]')) return; // (and a to-do list's words)
+    if (fromNearHit) e.stopPropagation();
     // Alt-drag on a sticky group's member rearranges inside the group (swap two slots)
     const swapMembers = tile.group ? [...tile.group.members].filter((m) => m.board) : [];
     if (!IS_VIEW && Swap.isSwapDrag({ sticky: !!(tile.group && tile.group.sticky), alt: e.altKey, mod: modKey(e), shift: e.shiftKey, memberCount: swapMembers.length })) {
@@ -3188,7 +3786,9 @@ function attachTileDrag(tile) {
     el.addEventListener('pointercancel', onUp);
     el.addEventListener('lostpointercapture', onUp); // the embed, or Chromium, took the pointer
     activeInteractions.add(onUp); // a recovery ends this drag properly, listeners and all
-  });
+  };
+  tile._onDragPointerDown = onTilePointerDown;
+  el.addEventListener('pointerdown', onTilePointerDown);
 }
 
 // ---------- board: swap two members of a sticky group ----------
@@ -3340,12 +3940,48 @@ function startLasso(e, lockedHit = null) {
   activeInteractions.add(onUp);
 }
 
+// When zoomed out, give small tiles (< 80px on screen) a generous 9-12px screen-space grab halo
+// so you can pick up and move them without having to snipe the exact pixel.
+function findNearSmallTile(clientX, clientY) {
+  const pt = toCanvas(clientX, clientY);
+  const z = Math.max(board.zoom || 1, 0.001);
+  let best = null;
+  let bestDist = Infinity;
+  let bestZ = -Infinity;
+  for (let i = tiles.length - 1; i >= 0; i--) {
+    const t = tiles[i];
+    if (!t || !t.board || t.culled || t.locked || t.frame || t.calendar || !t._onDragPointerDown) continue;
+    const sw = t.board.w * z, sh = t.board.h * z;
+    const minDim = Math.min(sw, sh);
+    if (minDim >= 80) continue;
+    const padPx = minDim < 36 ? 12 : 9;
+    const pad = padPx / z;
+    const x0 = t.board.x, y0 = t.board.y, x1 = x0 + t.board.w, y1 = y0 + t.board.h;
+    if (pt.x < x0 - pad || pt.x > x1 + pad || pt.y < y0 - pad || pt.y > y1 + pad) continue;
+    const dx = pt.x < x0 ? x0 - pt.x : (pt.x > x1 ? pt.x - x1 : 0);
+    const dy = pt.y < y0 ? y0 - pt.y : (pt.y > y1 ? pt.y - y1 : 0);
+    const distPx = Math.hypot(dx, dy) * z;
+    const tz = t.z != null ? t.z : i;
+    if (distPx < bestDist - 0.5 || (Math.abs(distPx - bestDist) <= 0.5 && tz > bestZ)) {
+      best = t; bestDist = distPx; bestZ = tz;
+    }
+  }
+  return best;
+}
+
 grid.addEventListener('pointerdown', (e) => {
   if (!isBoard()) return;
   // a locked tile is part of the board here: a drag on it draws the lasso (or pans), a click selects it
   const lockedHit = IS_VIEW ? null : lockedTileAt(e.target);
   const onBackground = e.target === grid || e.target === canvas || !!lockedHit || (!IS_VIEW && !!(frameBodyAt(e.target) || calendarBodyAt(e.target)));
   if (e.button === 1 || (e.button === 0 && e.altKey) || (e.button === 0 && onBackground && board.hand)) return startPan(e);
+  if (e.button === 0 && onBackground && !IS_VIEW && !lockedHit) {
+    const near = findNearSmallTile(e.clientX, e.clientY);
+    if (near) {
+      near._onDragPointerDown(e, true);
+      return;
+    }
+  }
   if (e.button === 0 && onBackground) return startLasso(e, lockedHit);
 });
 // right-click on empty board space: copy the selection, or paste where the cursor is
@@ -5665,6 +6301,7 @@ const ICON_PATHS = {
   fit: 'M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5',
   minus: 'M5 12h14',
   plus: 'M12 5v14M5 12h14',
+  newdoc: 'M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8zM14 3v5h5M12 11v6M9 14h6',
   open: 'M3 7a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v1M3 7v10a2 2 0 0 0 2 2h12l3-8H7l-4 8',
   save: 'M5 4h11l4 4v12H5zM8 4v5h7V4M8 20v-6h8v6',
   saveas: 'M5 4h11l4 4v4M5 4v16h7M8 4v5h7V4M18 15v6M15 18h6',
@@ -7220,10 +7857,14 @@ function renderCalendar(tile) {
         for (const sub of shown) {
           const ib = document.createElement('button');
           ib.type = 'button';
-          ib.className = 'cal-sub-icon' + (sub.isTrialEnd ? ' is-trial-end' : '');
+          const cardId = sub.displayCard || '';
+          ib.className = 'cal-sub-icon'
+            + (sub.isTrialEnd ? ' is-trial-end' : '')
+            + (cardId ? ` is-card-${cardId}` : '');
           const amtStr = RocketMoney.formatAmount(sub.displayAmount);
           const trialNote = sub.isTrialEnd ? ' · Trial ends' : (sub.isTrial && sub.endDate ? ` · Trial ends ${sub.endDate}` : '');
-          ib.title = `${sub.displayName}${amtStr ? ' — ' + amtStr : ''} (${RocketMoney.cadenceLabel(sub.displayCadence)}${trialNote})`;
+          const cardNote = sub.displayCardInfo ? ` · ${sub.displayCardInfo.label}` : '';
+          ib.title = `${sub.displayName}${amtStr ? ' — ' + amtStr : ''} (${RocketMoney.cadenceLabel(sub.displayCadence)}${cardNote}${trialNote})`;
           if (sub.iconDataUrl) {
             const img = document.createElement('img');
             img.src = sub.iconDataUrl;
@@ -7234,6 +7875,12 @@ function renderCalendar(tile) {
             ib.classList.add('is-monogram');
             ib.style.background = sub.color || RocketMoney.colorForName(sub.displayName);
             ib.textContent = RocketMoney.initials(sub.displayName);
+          }
+          if (cardId) {
+            const pip = document.createElement('span');
+            pip.className = `cal-sub-card-pip is-${cardId}`;
+            pip.setAttribute('aria-hidden', 'true');
+            ib.appendChild(pip);
           }
           ib.addEventListener('pointerdown', (e) => e.stopPropagation());
           ib.addEventListener('dblclick', (e) => e.stopPropagation());
@@ -7415,7 +8062,8 @@ function applyCalendarStackAfterDrag(group, startPos) {
 }
 
 function applyCalendarGridResist(rect) {
-  const thresh = 16 / Math.max(board.zoom, 0.01);
+  // Subtle 4px kiss on visible day dividers (was 16px, which felt too sticky inside small day cells)
+  const thresh = 4 / Math.max(board.zoom, 0.01);
   let bestX = rect.x, bestY = rect.y, snapX = null, snapY = null;
   let minDx = Infinity, minDy = Infinity;
   for (const calTile of tiles) {
@@ -8030,9 +8678,23 @@ async function triggerRmSync({ quick = false, page = 'recurring' } = {}) {
   }
 }
 
+async function triggerRmCsvImport() {
+  if (!window.api || !window.api.rmImportCsv) return;
+  const res = await window.api.rmImportCsv();
+  if (!res || res.canceled) return;
+  if (!res.ok) {
+    setStatus(res.error || 'Could not import CSV.', 5000);
+    return;
+  }
+  if (res.data) applyRmData(res.data);
+  setRmDialogTab('txs');
+  setStatus(`Imported ${res.importedCount} charge${res.importedCount === 1 ? '' : 's'} from CSV`, 4500);
+}
+
 function makeRmAvatar(sub) {
   const av = document.createElement('div');
-  av.className = 'rm-avatar';
+  const cardId = (sub && (sub.displayCard !== undefined ? sub.displayCard : sub.paymentCard)) || '';
+  av.className = 'rm-avatar' + (cardId ? ` is-card-${cardId}` : '');
   if (sub.iconDataUrl) {
     const img = document.createElement('img');
     img.src = sub.iconDataUrl;
@@ -8043,6 +8705,51 @@ function makeRmAvatar(sub) {
     av.textContent = RocketMoney.initials(sub.displayName || sub.name);
   }
   return av;
+}
+
+function makeRmCardPill(cardId, { interactive = true, onClick = null } = {}) {
+  const info = RocketMoney.cardMeta(cardId);
+  const el = document.createElement(interactive ? 'button' : 'span');
+  if (interactive) el.type = 'button';
+  el.className = 'rm-card-pill'
+    + (info ? ` is-${info.id}` : '')
+    + (!interactive ? ' is-static' : '');
+  if (info) {
+    const dot = document.createElement('span');
+    dot.className = 'rm-card-dot';
+    el.appendChild(dot);
+    el.appendChild(document.createTextNode(info.shortLabel));
+    el.title = interactive ? `${info.label} — click to switch card (Discover / Debit / None)` : info.label;
+  } else {
+    el.textContent = '+ Card';
+    el.title = 'Click to tag card (Discover / Debit)';
+  }
+  if (interactive && typeof onClick === 'function') {
+    el.addEventListener('click', (e) => {
+      e.stopPropagation();
+      onClick();
+    });
+  }
+  return el;
+}
+
+async function rmCycleSubCard(id) {
+  const cur = rmState.subscriptions.slice();
+  const idx = cur.findIndex((s) => s.id === id);
+  if (idx < 0) return;
+  const sub = cur[idx];
+  const eff = RocketMoney.effectiveSub(sub);
+  const order = ['', 'discover', 'debit'];
+  const nextCard = order[(order.indexOf(eff.displayCard || '') + 1) % order.length];
+  if (sub.source === 'rocketmoney') {
+    const customPaymentCard = nextCard === (sub.paymentCard || '')
+      ? ''
+      : (nextCard || 'none');
+    cur[idx] = { ...sub, customPaymentCard };
+  } else {
+    cur[idx] = { ...sub, paymentCard: nextCard, customPaymentCard: '' };
+  }
+  await rmSaveList(cur);
 }
 
 function closeRmDayPopover() {
@@ -8071,7 +8778,11 @@ function renderRmPopoverItems(year, month, day, items) {
     meta.className = 'rm-pop-meta';
     const nameEl = document.createElement('div');
     nameEl.className = 'rm-pop-name';
-    nameEl.textContent = sub.displayName;
+    const nameTxt = document.createElement('span');
+    nameTxt.className = 'rm-pop-name-txt';
+    nameTxt.textContent = sub.displayName;
+    nameEl.appendChild(nameTxt);
+    nameEl.appendChild(makeRmCardPill(sub.displayCard, { interactive: true, onClick: () => rmCycleSubCard(sub.id) }));
     const subEl = document.createElement('div');
     subEl.className = 'rm-pop-sub';
     const trialTag = sub.isTrialEnd
@@ -8142,12 +8853,25 @@ async function rmToggleOrDeleteSub(id) {
   await rmSaveList(cur);
 }
 
+let rmFormPaymentCard = '';
+
+function setRmFormCard(cardId) {
+  rmFormPaymentCard = RocketMoney.normalizePaymentCard(cardId, false);
+  const seg = document.getElementById('rm-f-card-seg');
+  if (seg) {
+    seg.querySelectorAll('.rm-card-opt').forEach((btn) => {
+      btn.classList.toggle('on', (btn.dataset.card || '') === rmFormPaymentCard);
+    });
+  }
+  renderRmFormPreview();
+}
+
 function renderRmFormPreview() {
   const prev = document.getElementById('rm-f-preview');
   if (!prev) return;
   prev.innerHTML = '';
   const name = (document.getElementById('rm-f-name').value || '').trim() || 'S';
-  prev.appendChild(makeRmAvatar({ name, displayName: name, iconDataUrl: rmFormIconDataUrl, color: RocketMoney.colorForName(name) }));
+  prev.appendChild(makeRmAvatar({ name, displayName: name, iconDataUrl: rmFormIconDataUrl, color: RocketMoney.colorForName(name), displayCard: rmFormPaymentCard }));
 }
 
 function openRmForm({ sub = null, charge = null, defaultDate = '' } = {}) {
@@ -8188,7 +8912,7 @@ function openRmForm({ sub = null, charge = null, defaultDate = '' } = {}) {
   rmFormIconUrl = sub ? (sub.iconUrl || '') : (charge ? (charge.iconUrl || '') : '');
   document.getElementById('rm-f-icon-url').value = rmFormIconUrl;
   document.getElementById('rm-f-reset').hidden = !(sub && sub.source === 'rocketmoney');
-  renderRmFormPreview();
+  setRmFormCard(eff ? eff.displayCard : (charge ? (charge.paymentCard || '') : ''));
   form.hidden = false;
   document.getElementById('rm-f-cadence').focus();
 }
@@ -8231,7 +8955,7 @@ function renderRmTxList() {
   if (!all.length) {
     const empty = document.createElement('div');
     empty.className = 'rm-empty';
-    empty.textContent = 'No Rocket Money charges synced yet. Click "Sync charges…" above to open your Rocket Money Transactions page and pull recent charges.';
+    empty.textContent = 'No Rocket Money charges yet. Export a CSV from Rocket Money in your browser and click "Import CSV…" above, or click "Sync charges…".';
     listEl.appendChild(empty);
     return;
   }
@@ -8260,16 +8984,19 @@ function renderRmTxList() {
 
   const trackedSlugs = new Set((rmState.subscriptions || []).filter((s) => !s.hidden).map((s) => RocketMoney.slugify(RocketMoney.effectiveSub(s).displayName)));
 
-  for (const tx of filtered.slice(0, 120)) {
+  for (const tx of filtered.slice(0, 200)) {
     const row = document.createElement('div');
     row.className = 'rm-row';
-    row.appendChild(makeRmAvatar({ name: tx.name, displayName: tx.name, iconDataUrl: tx.iconDataUrl, color: RocketMoney.colorForName(tx.name) }));
+    row.appendChild(makeRmAvatar({ name: tx.name, displayName: tx.name, iconDataUrl: tx.iconDataUrl, color: RocketMoney.colorForName(tx.name), paymentCard: tx.paymentCard }));
 
     const meta = document.createElement('div');
     meta.className = 'rm-row-meta';
     const nameEl = document.createElement('div');
     nameEl.className = 'rm-row-name';
     nameEl.textContent = tx.name;
+    if (tx.paymentCard) {
+      nameEl.appendChild(makeRmCardPill(tx.paymentCard, { interactive: false }));
+    }
     if (trackedSlugs.has(RocketMoney.slugify(tx.name))) {
       const b = document.createElement('span');
       b.className = 'rm-badge';
@@ -8360,6 +9087,7 @@ function renderRmDialogList() {
     badge.className = 'rm-badge' + (s.source === 'manual' ? ' manual' : '');
     badge.textContent = s.source === 'manual' ? 'Ozy' : 'Rocket Money';
     nameEl.appendChild(badge);
+    nameEl.appendChild(makeRmCardPill(eff.displayCard, { interactive: true, onClick: () => rmCycleSubCard(s.id) }));
     if (s.isTrial) {
       const tb = document.createElement('span');
       tb.className = 'rm-badge trial';
@@ -8455,6 +9183,8 @@ function openRmDialog({ editId = null, addForDate = '', tab = 'subs' } = {}) {
     dlg.addEventListener('keydown', (e) => { if (e.key === 'Escape') { e.stopPropagation(); close(); } });
 
     document.getElementById('rm-sync-btn').addEventListener('click', () => triggerRmSync({ quick: false, page: 'recurring' }));
+    const importBtn = document.getElementById('rm-import-csv-btn');
+    if (importBtn) importBtn.addEventListener('click', triggerRmCsvImport);
     document.getElementById('rm-refresh-btn').addEventListener('click', () => triggerRmSync({ quick: true, page: 'recurring' }));
     document.getElementById('rm-disconnect-btn').addEventListener('click', async () => {
       if (!window.api || !window.api.rmDisconnect) return;
@@ -8465,6 +9195,8 @@ function openRmDialog({ editId = null, addForDate = '', tab = 'subs' } = {}) {
     document.getElementById('rm-tab-subs').addEventListener('click', () => setRmDialogTab('subs'));
     document.getElementById('rm-tab-txs').addEventListener('click', () => setRmDialogTab('txs'));
     document.getElementById('rm-tx-search').addEventListener('input', renderRmTxList);
+    const txImportBtn = document.getElementById('rm-tx-import-btn');
+    if (txImportBtn) txImportBtn.addEventListener('click', triggerRmCsvImport);
     document.getElementById('rm-sync-tx-btn').addEventListener('click', () => triggerRmSync({ quick: false, page: 'transactions' }));
     document.getElementById('rm-f-trial').addEventListener('change', (e) => {
       const endWrap = document.getElementById('rm-f-end-wrap');
@@ -8480,6 +9212,13 @@ function openRmDialog({ editId = null, addForDate = '', tab = 'subs' } = {}) {
     });
 
     document.getElementById('rm-new-btn').addEventListener('click', () => openRmForm({}));
+    const cardSeg = document.getElementById('rm-f-card-seg');
+    if (cardSeg) {
+      cardSeg.addEventListener('click', (e) => {
+        const btn = e.target.closest('.rm-card-opt');
+        if (btn) setRmFormCard(btn.dataset.card || '');
+      });
+    }
     document.getElementById('rm-f-name').addEventListener('input', renderRmFormPreview);
     document.getElementById('rm-f-cancel').addEventListener('click', () => { document.getElementById('rm-form').hidden = true; });
     document.getElementById('rm-f-clear-icon').addEventListener('click', () => {
@@ -8521,7 +9260,7 @@ function openRmDialog({ editId = null, addForDate = '', tab = 'subs' } = {}) {
       const cur = rmState.subscriptions.slice();
       const idx = cur.findIndex((s) => s.id === rmEditingId);
       if (idx >= 0) {
-        cur[idx] = { ...cur[idx], customName: '', customAmount: null, customDayOfMonth: null, customCadence: '', hidden: false };
+        cur[idx] = { ...cur[idx], customName: '', customAmount: null, customDayOfMonth: null, customCadence: '', customPaymentCard: '', hidden: false };
         await rmSaveList(cur);
         document.getElementById('rm-form').hidden = true;
       }
@@ -8546,12 +9285,16 @@ function openRmDialog({ editId = null, addForDate = '', tab = 'subs' } = {}) {
         if (idx >= 0) {
           const prev = cur[idx];
           if (prev.source === 'rocketmoney') {
+            const customPaymentCard = rmFormPaymentCard === (prev.paymentCard || '')
+              ? ''
+              : (rmFormPaymentCard || 'none');
             cur[idx] = {
               ...prev,
               customName: name !== prev.name ? name : '',
               customAmount: amount !== prev.amount ? amount : null,
               customCadence: cadence !== prev.cadence ? cadence : '',
               customDayOfMonth: dayOfMonth !== prev.dayOfMonth ? dayOfMonth : null,
+              customPaymentCard,
               isTrial,
               endDate,
               iconDataUrl: rmFormIconDataUrl,
@@ -8565,6 +9308,8 @@ function openRmDialog({ editId = null, addForDate = '', tab = 'subs' } = {}) {
               cadence,
               dayOfMonth,
               anchorDate: dateStr || prev.anchorDate,
+              paymentCard: rmFormPaymentCard,
+              customPaymentCard: '',
               isTrial,
               endDate,
               iconDataUrl: rmFormIconDataUrl,
@@ -8581,6 +9326,7 @@ function openRmDialog({ editId = null, addForDate = '', tab = 'subs' } = {}) {
           cadence,
           dayOfMonth,
           anchorDate: dateStr || RocketMoney.formatIsoDate(new Date().getFullYear(), new Date().getMonth() + 1, dayOfMonth),
+          paymentCard: rmFormPaymentCard,
           isTrial,
           endDate,
           iconDataUrl: rmFormIconDataUrl,
@@ -8608,6 +9354,7 @@ const FEATURE_EXTRA = [
   ['Sync Rocket Money', 'Connect Rocket Money and populate circular subscription icons on calendars', '', () => triggerRmSync({ quick: false }), 'calendar'],
   ['Add from Rocket Money charges', 'Search recent Rocket Money charges and mark any as recurring, one-time, or trial', '', () => openRmDialog({ tab: 'txs' }), 'calendar'],
   ['Manage subscriptions', 'Add, edit, or hide Rocket Money & manual calendar subscriptions', '', () => openRmDialog(), 'calendar'],
+  ['Reels catalogue (Phone inbox)', 'Open saved Instagram Reels sent from your iPhone', '', () => { sidebar.setTab('reels'); if (!settings.sidebar.open) sidebar.open(); }, 'board'],
   ['Find words on the board', 'In notes, text, frame titles and file names; Enter goes to the next', 'Ctrl+F', () => openFind(), 'search'],
   ['Search pictures and videos', 'By their names, as thumbnails', 'Ctrl+Shift+F', () => openMediaSearch(), 'photosearch'],
   ['Overview map', 'The small map of the whole board, bottom right', 'M', () => setMiniMap(!miniOn), 'map'],
@@ -10674,16 +11421,59 @@ function renderEmptyRecent() {
   if (!el) return;
   let items = [];
   // updateChrome can run before the settings binding further down exists (temporal dead zone)
-  try { items = !window.OZY_VIEW && settings && Array.isArray(settings.recentSessions) ? settings.recentSessions.slice(0, 3) : []; } catch { return; }
+  try { items = !window.OZY_VIEW && settings && Array.isArray(settings.recentSessions) ? settings.recentSessions.slice(0, 5) : []; } catch { return; }
   el.hidden = !items.length; el.textContent = '';
   if (!items.length) return;
-  el.append('Recent: ');
-  items.forEach((e, i) => {
-    const a = document.createElement('a'); a.href = '#'; a.textContent = basename(e.path); a.title = e.path;
-    a.addEventListener('click', (ev) => { ev.preventDefault(); openRecent(e.path); });
-    el.appendChild(a);
-    if (i < items.length - 1) el.append(' · ');
-  });
+
+  const head = document.createElement('div');
+  head.className = 'empty-recent-head';
+  const title = document.createElement('span');
+  title.className = 'empty-recent-title';
+  title.textContent = 'Recent boards';
+  const headBtns = document.createElement('div');
+  headBtns.className = 'empty-recent-head-btns';
+  const browse = document.createElement('button');
+  browse.type = 'button';
+  browse.className = 'empty-recent-browse';
+  browse.textContent = 'Open folder…';
+  browse.addEventListener('click', () => openSession());
+  const newBtn = document.createElement('button');
+  newBtn.type = 'button';
+  newBtn.className = 'empty-recent-browse is-primary';
+  newBtn.textContent = 'New session';
+  newBtn.title = 'Start working on this blank board';
+  newBtn.addEventListener('click', () => dismissEmptyWelcome());
+  headBtns.append(browse, newBtn);
+  head.append(title, headBtns);
+  el.appendChild(head);
+
+  const list = document.createElement('div');
+  list.className = 'empty-recent-list';
+  for (const e of items) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'empty-recent-btn';
+    btn.title = e.path;
+    const ico = document.createElement('span');
+    ico.className = 'empty-recent-ico';
+    ico.textContent = '◫';
+    const meta = document.createElement('span');
+    meta.className = 'empty-recent-meta';
+    const nm = document.createElement('div');
+    nm.className = 'empty-recent-name';
+    nm.textContent = basename(e.path).replace(/\.mvp$/i, '');
+    const dir = document.createElement('div');
+    dir.className = 'empty-recent-path';
+    dir.textContent = Sources.parentDir(e.path) || e.path;
+    meta.append(nm, dir);
+    const arr = document.createElement('span');
+    arr.className = 'empty-recent-arrow';
+    arr.textContent = '→';
+    btn.append(ico, meta, arr);
+    btn.addEventListener('click', () => openRecent(e.path));
+    list.appendChild(btn);
+  }
+  el.appendChild(list);
 }
 if (!window.OZY_VIEW) {
   document.getElementById('btn-open-recent').addEventListener('click', (e) => { e.stopPropagation(); recentList.hidden = !recentList.hidden; if (!recentList.hidden) renderRecentMenu(); });
@@ -10708,19 +11498,62 @@ document.getElementById('add-local').addEventListener('click', async () => {
 });
 document.getElementById('add-url').addEventListener('click', () => { menuList.hidden = true; urlBar.hidden = false; urlInput.focus(); });
 document.getElementById('url-cancel').addEventListener('click', closeUrlBar);
-function submitUrl() {
-  if (!viewMayEdit()) return;
-  const parsed = WebUrl.parse(urlInput.value);
-  if (!parsed) { setStatus('That is not a YouTube or Twitch link I understand'); return; }
-  if (parsed.kind === 'playlist') { sidebar.addPlaylist(urlInput.value.trim()); closeUrlBar(); return; }
-  const t = addWebTile(urlInput.value.trim(), parsed);
-  if (isBoard()) placeOnBoard([t]);
+function placeTileInViewportCenter(t, fallbackAspect = 16 / 9) {
+  if (!t || !isBoard()) return;
+  const gr = grid.getBoundingClientRect();
+  const z = Math.max(board.zoom || 1, 0.001);
+  const center = toCanvas(gr.left + gr.width / 2, gr.top + gr.height / 2);
+  const aspect = (t.aspect && t.aspect > 0.2 && t.aspect < 4) ? t.aspect : fallbackAspect;
+  // Size comfortably to ~48% of visible screen height, capped to ~70% of visible screen width for wide videos
+  let h = Math.max(120 / z, (gr.height * 0.48) / z);
+  let w = h * aspect;
+  const maxW = (gr.width * 0.70) / z;
+  if (w > maxW && maxW > 0) { w = maxW; h = w / aspect; }
+  t.board = { x: center.x - w / 2, y: center.y - h / 2, w, h };
+}
+
+function addWebUrlToBoard(rawUrl) {
+  if (!viewMayEdit()) return false;
+  const trimmed = String(rawUrl || '').trim();
+  const parsed = WebUrl.parse(trimmed);
+  if (!parsed) {
+    setStatus('That is not a YouTube or Twitch link I understand', 4000);
+    return false;
+  }
+  if (parsed.kind === 'playlist') {
+    sidebar.addPlaylist(trimmed);
+    return true;
+  }
+  const wasEmpty = tiles.length === 0;
+  const t = addWebTile(trimmed, parsed);
+  if (isBoard()) placeTileInViewportCenter(t, parsed.kind === 'short' ? 9 / 16 : 16 / 9);
   layoutTiles();
-  if (tiles.length === 1) scheduleFit();
-  closeUrlBar();
+  if (wasEmpty && tiles.length) scheduleFit();
+  if (isBoard()) setSelection([t]);
+  markOnBoard();
+  renderTimeline();
+  setTimeout(applyLiveBudget, 0);
+  setStatus(`Added ${WebUrl.label(parsed)} to center of screen`, 2500);
+  return true;
+}
+
+function submitUrl() {
+  if (addWebUrlToBoard(urlInput.value)) closeUrlBar();
 }
 document.getElementById('url-go').addEventListener('click', submitUrl);
 urlInput.addEventListener('keydown', (e) => { e.stopPropagation(); if (e.key === 'Enter') submitUrl(); if (e.key === 'Escape') closeUrlBar(); });
+function startNewSession() {
+  if (!viewMayEdit()) return;
+  if (tiles.length && !confirm(`Start a new blank session? (${tiles.length} item${tiles.length === 1 ? '' : 's'} on the current board will be closed.)`)) return;
+  clearAll();
+  sessionPath = null;
+  emptyWelcomeDismissed = true;
+  if (isBoard()) { board.panX = 0; board.panY = 0; board.zoom = 1; applyBoardView(); }
+  updateChrome();
+  setStatus('New blank session', 2500);
+}
+const newSessionBtn = document.getElementById('btn-new-session');
+if (newSessionBtn) newSessionBtn.addEventListener('click', startNewSession);
 document.getElementById('btn-open').addEventListener('click', () => openSession());
 // Save saves in place (or asks for a file the first time); right-click always opens Save as…
 const saveBtn = document.getElementById('btn-save');
@@ -11081,14 +11914,15 @@ const sidebar = {
     if (s) s.classList.toggle('toggled', on && fav);
   },
   toggle() { settings.sidebar.open ? sidebar.close() : sidebar.open(); },
-  // three tabs: 'local' (folders), 'web' (YouTube / Twitch playlists) and 'fav' (the starred
-  // tiles on this board); remembered in settings
+  // four tabs: 'local' (folders), 'web' (YouTube / Twitch playlists), 'fav' (starred tiles), and 'reels' (Phone Reels catalogue)
   setTab(tab) {
-    settings.sidebar.tab = tab === 'web' || tab === 'fav' ? tab : 'local';
+    settings.sidebar.tab = tab === 'web' || tab === 'fav' || tab === 'reels' ? tab : 'local';
     sbEl.classList.toggle('tab-is-local', settings.sidebar.tab === 'local');
     sbEl.classList.toggle('tab-is-web', settings.sidebar.tab === 'web');
     sbEl.classList.toggle('tab-is-fav', settings.sidebar.tab === 'fav');
+    sbEl.classList.toggle('tab-is-reels', settings.sidebar.tab === 'reels');
     if (settings.sidebar.tab === 'fav') renderFavorites();
+    if (settings.sidebar.tab === 'reels') renderReelsCatalogue();
     for (const b of sbEl.querySelectorAll('.sb-tabs button')) b.classList.toggle('active', b.dataset.tab === settings.sidebar.tab);
     sidebar.lit();
     saveSettings();
@@ -12323,6 +13157,7 @@ window.addEventListener('keydown', (e) => {
     }
   }
   if (key === 'd' && !ctrl && !e.shiftKey && isBoard() && !IS_VIEW) { e.preventDefault(); setLineTool(!lineTool); return; }
+  if (ctrl && key === 'n' && !IS_VIEW) { e.preventDefault(); startNewSession(); return; }
   if (key === 'n' && !ctrl && !e.shiftKey && isBoard() && !IS_VIEW) { e.preventDefault(); addShapeAt('note', placePoint()); return; }
   if (key === 'p' && !ctrl && isBoard() && !IS_VIEW) { e.preventDefault(); const k = e.shiftKey ? 'highlighter' : 'pen'; setPenTool(penTool === k ? null : k); return; }
 
@@ -12836,3 +13671,236 @@ if (window.api.onBus) window.api.onBus((msg) => {
   if (msg.type === 'playback') applyPlayback(msg);
   else if (msg.type === 'clock' && IS_VIEW) applyClock(msg);
 });
+
+// ---------- Phone-to-Ozy Instagram Reels Catalogue ----------
+let reelsState = { topic: '', endpointUrl: '', connected: false, reels: [] };
+
+function applyReelsData(data) {
+  if (!data || typeof data !== 'object') return;
+  const prevIds = new Set((reelsState.reels || []).map((r) => r.id));
+  reelsState = {
+    topic: data.topic || '',
+    endpointUrl: data.endpointUrl || '',
+    connected: !!data.connected,
+    reels: Array.isArray(data.reels) ? data.reels : [],
+  };
+  const countEl = document.querySelector('.sb-tabs .reels-count');
+  if (countEl) countEl.textContent = reelsState.reels.length ? String(reelsState.reels.length) : '';
+  const epInput = document.getElementById('reels-endpoint-input');
+  if (epInput) epInput.value = reelsState.endpointUrl || '';
+  renderReelsCatalogue();
+  if (prevIds.size > 0) {
+    const newest = reelsState.reels.find((r) => !prevIds.has(r.id));
+    if (newest) setStatus(`Reel received from phone — downloading…`, 4500);
+  }
+}
+
+function addReelToBoard(reel) {
+  if (!reel || !reel.filePath || !viewMayEdit()) return;
+  const wasEmpty = tiles.length === 0;
+  const t = addVideo(reel.filePath);
+  if (!t) return;
+  if (isBoard()) placeTileInViewportCenter(t, 9 / 16);
+  layoutTiles();
+  if (wasEmpty && tiles.length) scheduleFit();
+  if (isBoard()) setSelection([t]);
+  markOnBoard();
+  renderTimeline();
+  setTimeout(applyLiveBudget, 0);
+  setStatus(`Added Reel${reel.creator ? ' (' + reel.creator + ')' : ''} to center of screen`, 2500);
+}
+
+function renderReelsCatalogue() {
+  const dot = document.getElementById('reels-dot');
+  const stTxt = document.getElementById('reels-status-txt');
+  const listEl = document.getElementById('reels-list');
+  const searchEl = document.getElementById('reels-search');
+  if (!listEl) return;
+
+  if (dot) dot.classList.toggle('on', !!reelsState.connected);
+  if (stTxt) stTxt.textContent = reelsState.connected ? 'Inbox live (Wi-Fi + 5G)' : 'Connecting inbox…';
+
+  const q = searchEl ? searchEl.value : '';
+  const items = typeof Reels !== 'undefined' ? Reels.filterReels(reelsState.reels, q) : reelsState.reels;
+  listEl.innerHTML = '';
+
+  if (!items.length) {
+    const empty = document.createElement('div');
+    empty.className = 'reels-empty';
+    empty.textContent = reelsState.reels.length
+      ? `No saved Reels match "${q}".`
+      : 'No Reels yet. Click "iPhone Setup" above to connect your iPhone Share Sheet (works on Wi-Fi & cellular), or paste an Instagram Reel link.';
+    listEl.appendChild(empty);
+    return;
+  }
+
+  for (const r of items) {
+    const card = document.createElement('div');
+    card.className = 'reel-card' + (r.status === 'ready' && r.filePath ? ' is-ready' : '');
+
+    const thumb = document.createElement('div');
+    thumb.className = 'reel-thumb';
+    if (r.thumbDataUrl) {
+      const img = document.createElement('img');
+      img.src = r.thumbDataUrl;
+      img.alt = r.title || 'Reel';
+      thumb.appendChild(img);
+    } else {
+      thumb.textContent = r.status === 'downloading' || r.status === 'queued' ? '⏳' : (r.status === 'error' ? '!' : '🎬');
+    }
+    card.appendChild(thumb);
+
+    const meta = document.createElement('div');
+    meta.className = 'reel-meta';
+    const title = document.createElement('div');
+    title.className = 'reel-title';
+    title.textContent = r.title || r.creator || r.url.replace(/^https?:\/\/(?:www\.)?/i, '');
+    const sub = document.createElement('div');
+    sub.className = 'reel-sub' + (r.status === 'error' ? ' is-err' : (r.status === 'downloading' || r.status === 'queued' ? ' is-dl' : ''));
+    if (r.status === 'downloading') sub.textContent = 'Downloading Reel…';
+    else if (r.status === 'queued') sub.textContent = 'Queued for download…';
+    else if (r.status === 'error') sub.textContent = r.error || 'Download failed';
+    else {
+      const bits = [];
+      if (r.creator) bits.push(r.creator);
+      if (r.duration > 0) bits.push(`${Math.round(r.duration)}s`);
+      sub.textContent = bits.join(' · ') || 'Ready — click to add to board';
+    }
+    meta.append(title, sub);
+    card.appendChild(meta);
+
+    const acts = document.createElement('div');
+    acts.className = 'reel-acts';
+    if (r.status === 'ready' && r.filePath) {
+      const addBtn = document.createElement('button');
+      addBtn.type = 'button';
+      addBtn.className = 'add';
+      addBtn.textContent = '+ Board';
+      addBtn.title = 'Add this Reel to your current board';
+      addBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        addReelToBoard(r);
+      });
+      acts.appendChild(addBtn);
+      card.addEventListener('click', () => addReelToBoard(r));
+    } else if (r.status === 'error') {
+      const retryBtn = document.createElement('button');
+      retryBtn.type = 'button';
+      retryBtn.textContent = 'Retry';
+      retryBtn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        if (window.api && window.api.reelsRetry) {
+          const res = await window.api.reelsRetry(r.id);
+          if (res && res.data) applyReelsData(res.data);
+        }
+      });
+      acts.appendChild(retryBtn);
+    }
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.textContent = '✕';
+    delBtn.title = 'Remove Reel from catalogue';
+    delBtn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      if (window.api && window.api.reelsRemove) {
+        const res = await window.api.reelsRemove(r.id);
+        if (res && res.data) applyReelsData(res.data);
+      }
+    });
+    acts.appendChild(delBtn);
+    card.appendChild(acts);
+    listEl.appendChild(card);
+  }
+}
+
+(() => {
+  if (window.api && window.api.reelsGetData) {
+    window.api.reelsGetData().then(applyReelsData).catch(() => {});
+  }
+  if (window.api && window.api.onReelsUpdate) {
+    window.api.onReelsUpdate(applyReelsData);
+  }
+
+  const webAddForm = document.getElementById('web-add-form');
+  if (webAddForm) {
+    webAddForm.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const inp = document.getElementById('web-add-input');
+      const raw = inp ? inp.value.trim() : '';
+      if (!raw) return;
+      if (addWebUrlToBoard(raw) && inp) inp.value = '';
+    });
+  }
+
+  const addForm = document.getElementById('reels-add-form');
+  if (addForm) {
+    addForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const inp = document.getElementById('reels-add-input');
+      const raw = inp ? inp.value.trim() : '';
+      if (!raw || !window.api || !window.api.reelsAddUrl) return;
+      const res = await window.api.reelsAddUrl(raw);
+      if (!res || !res.ok) {
+        setStatus((res && res.error) || 'Not an Instagram Reel URL.', 4000);
+        return;
+      }
+      if (inp) inp.value = '';
+      if (res.data) applyReelsData(res.data);
+      setStatus(res.addedCount > 0 ? 'Reel queued — downloading…' : 'Reel is already in your catalogue.', 3500);
+    });
+  }
+  const searchEl = document.getElementById('reels-search');
+  if (searchEl) searchEl.addEventListener('input', renderReelsCatalogue);
+
+  const pollBtn = document.getElementById('reels-poll-btn');
+  if (pollBtn) {
+    pollBtn.addEventListener('click', async () => {
+      if (!window.api || !window.api.reelsPoll) return;
+      const res = await window.api.reelsPoll();
+      if (res && res.data) applyReelsData(res.data);
+      setStatus(res && res.addedCount > 0 ? `Pulled ${res.addedCount} new Reel${res.addedCount === 1 ? '' : 's'} from phone` : 'Reels inbox is up to date', 3000);
+    });
+  }
+  const folderBtn = document.getElementById('reels-folder-btn');
+  if (folderBtn) {
+    folderBtn.addEventListener('click', () => {
+      if (window.api && window.api.reelsOpenFolder) window.api.reelsOpenFolder();
+    });
+  }
+
+  const setupDlg = document.getElementById('reels-setup-dialog');
+  const openSetup = () => {
+    if (!setupDlg) return;
+    const ep = document.getElementById('reels-endpoint-input');
+    if (ep) ep.value = reelsState.endpointUrl || '';
+    setupDlg.hidden = false;
+  };
+  const closeSetup = () => { if (setupDlg) setupDlg.hidden = true; };
+  const setupBtn = document.getElementById('reels-setup-btn');
+  if (setupBtn) setupBtn.addEventListener('click', openSetup);
+  const setupClose = document.getElementById('reels-setup-close');
+  if (setupClose) setupClose.addEventListener('click', closeSetup);
+  if (setupDlg) {
+    setupDlg.addEventListener('click', (e) => { if (e.target === setupDlg) closeSetup(); });
+    setupDlg.addEventListener('keydown', (e) => { if (e.key === 'Escape') { e.stopPropagation(); closeSetup(); } });
+  }
+  const copyBtn = document.getElementById('reels-copy-url');
+  if (copyBtn) {
+    copyBtn.addEventListener('click', async () => {
+      const val = reelsState.endpointUrl || '';
+      if (!val) return;
+      try { await navigator.clipboard.writeText(val); } catch {}
+      copyBtn.textContent = 'Copied!';
+      setTimeout(() => { copyBtn.textContent = 'Copy'; }, 1800);
+    });
+  }
+  const resetBtn = document.getElementById('reels-reset-topic');
+  if (resetBtn) {
+    resetBtn.addEventListener('click', async () => {
+      if (!window.api || !window.api.reelsResetTopic) return;
+      const res = await window.api.reelsResetTopic();
+      if (res && res.data) applyReelsData(res.data);
+      setStatus('Generated a new private Ozy Inbox URL — update your iPhone Shortcut with the new link.', 5000);
+    });
+  }
+})();
