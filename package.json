@@ -1,7 +1,7 @@
 {
   "name": "ozy-multi-media-player",
-  "version": "0.2.0",
-  "buildVersion": "0.2.0.3",
+  "version": "0.3.55",
+  "buildVersion": "0.3.0.55",
   "description": "Local multi-video player and comparison board with YouTube/Twitch tiles",
   "main": "main.js",
   "private": true,
@@ -23,7 +23,7 @@
   "build": {
     "appId": "com.ozy.multimediaplayer",
     "productName": "Ozy Multi Media Player",
-    "buildVersion": "0.2.0.3",
+    "buildVersion": "0.3.0.55",
     "directories": {
       "output": "dist"
     },

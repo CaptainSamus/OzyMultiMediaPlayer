@@ -11108,7 +11108,7 @@ function collectSession() {
     masterVolume,
     // every record leads with the tile's stable id (v6, additive: older builds ignore it)
     favFolders: favFolders.map((f) => ({ id: f.id, name: f.name, color: f.color, open: f.open !== false })), // the Favorites tab's folders
-    videos: tiles.map((t) => ({ id: t.id, ...(t.rotation ? { rotation: t.rotation } : {}), ...(t.z != null ? { z: t.z } : {}), ...(t.locked ? { locked: true } : {}), ...(t.favorite ? { favorite: true, ...(t.favFolder ? { favFolder: t.favFolder } : {}) } : {}), ...(t.type === 'line' ? {
+    videos: tiles.map((t) => ({ id: t.id, ...(t.rotation ? { rotation: t.rotation } : {}), ...(t.z != null ? { z: t.z } : {}), ...(t.locked ? { locked: true } : {}), ...(t.favorite ? { favorite: true, ...(t.favFolder ? { favFolder: t.favFolder } : {}), ...(Favorites.tierOf(t) > 1 ? { favTier: Favorites.tierOf(t) } : {}) } : {}), ...(t.type === 'line' ? {
       // a line: its points (fractions of its box) and look; older builds skip it (no path)
       type: 'line', points: t.points.map((p) => p.slice()), style: { ...t.style },
       ...(t.ends ? { ends: t.ends.map((e) => (e ? { ...e } : null)) } : {}), ...(t.freehand ? { freehand: true } : {}),
@@ -11172,7 +11172,7 @@ function collectSession() {
 // when the record can't build one) and whether its file is currently unreachable.
 function buildFromRecord(v) {
   const t = buildTileFromRecord(v);
-  if (t && Favorites.fromRecord(v)) { t.favFolder = Favorites.folderOf(v, favFolders); setFavorite(t, true, { quiet: true }); } // starred (and filed) when saved / removed / copied
+  if (t && Favorites.fromRecord(v)) { t.favFolder = Favorites.folderOf(v, favFolders); t.favTier = Favorites.tierOf(v); setFavorite(t, true, { quiet: true }); } // starred (and filed) when saved / removed / copied
   // turned on the board (degrees clockwise; 2026-11-06, for Miro imports): drawn turned, about its middle
   if (t) applySavedZ(t, v); // its place in the stack
   if (t && v && v.locked === true) setLocked(t, true, { quiet: true });
@@ -11965,39 +11965,71 @@ function attachFavorite(tile) {
   if (!top) return;
   const btn = document.createElement('button');
   btn.className = 'fav';
-  btn.addEventListener('click', (e) => { e.stopPropagation(); if (!IS_VIEW) setFavorite(tile, !tile.favorite); });
+  btn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (IS_VIEW) return;
+    if (e.shiftKey) {
+      // Shift+click cycles favorite tiers (★ → ★★ → 👑 → ★)
+      setFavoriteTier(tile, tile.favorite ? Favorites.nextTier(tile.favTier) : 2);
+      return;
+    }
+    setFavorite(tile, !tile.favorite);
+  });
   btn.addEventListener('dblclick', (e) => e.stopPropagation()); // not a fullscreen
-  btn.addEventListener('contextmenu', (e) => { e.preventDefault(); e.stopPropagation(); openFavMenu(tile, e.clientX, e.clientY); }); // which folder
+  btn.addEventListener('contextmenu', (e) => { e.preventDefault(); e.stopPropagation(); openFavMenu(tile, e.clientX, e.clientY); }); // tier & folder
   const remove = top.querySelector('.remove');
   if (remove) remove.after(btn); else top.prepend(btn);
   const badge = document.createElement('span');
   badge.className = 'fav-badge'; badge.textContent = '★';
   tile.el.appendChild(badge);
   tile.favBtn = btn;
+  tile.favBadge = badge;
   tile.favorite = !!tile.favorite;
+  tile.favTier = Favorites.tierOf(tile);
   paintFavorite(tile);
 }
 function paintFavorite(tile) {
-  tile.el.classList.toggle('favorite', !!tile.favorite);
+  const on = !!tile.favorite;
+  const tier = on ? Favorites.tierOf(tile) : 1;
+  const meta = Favorites.tierMeta(tier);
+  tile.el.classList.toggle('favorite', on);
+  if (on) tile.el.dataset.favTier = String(tier); else delete tile.el.dataset.favTier;
   // a favorite in a folder wears that folder's colour (ring, badge, star)
-  const f = tile.favorite && tile.favFolder ? favFolderById(tile.favFolder) : null;
+  const f = on && tile.favFolder ? favFolderById(tile.favFolder) : null;
   if (f) tile.el.style.setProperty('--fav-c', f.color); else tile.el.style.removeProperty('--fav-c');
+  if (tile.favBadge) tile.favBadge.textContent = meta.icon;
   if (tile.favBtn) {
-    tile.favBtn.textContent = tile.favorite ? '★' : '☆';
-    tile.favBtn.classList.toggle('on', !!tile.favorite);
-    tile.favBtn.title = tile.favorite ? `Favorite${f ? ' in ' + f.name : ''}: click to unstar, right-click to file it in a folder` : 'Star as a favorite (listed under ★ Favorites). Right-click: star it into a folder';
+    tile.favBtn.textContent = on ? meta.icon : '☆';
+    tile.favBtn.classList.toggle('on', on);
+    if (on) tile.favBtn.dataset.favTier = String(tier); else delete tile.favBtn.dataset.favTier;
+    tile.favBtn.title = on
+      ? `${meta.name}${f ? ' in ' + f.name : ''}: click to unstar, Shift+click to cycle tier, right-click for tier & folder`
+      : 'Star as a favorite (listed under ★ Favorites). Shift+click: Special (★★). Right-click: tier & folder';
   }
   scheduleFavorites();
 }
 function setFavorite(tile, on, { quiet = false } = {}) {
   if (!viewMayEdit() || tile.type === 'text' || tile.type === 'line') return;
   tile.favorite = !!on;
-  if (!on) tile.favFolder = null; // starred again later, it starts out of any folder
+  if (!on) { tile.favFolder = null; tile.favTier = 1; } // starred again later, it starts fresh
+  else tile.favTier = Favorites.tierOf(tile);
   paintFavorite(tile);
   if (!on) scheduleOffscreen(); // no longer kept playing out of view
   if (quiet) return;
-  logUi('info', on ? 'favorite added' : 'favorite removed', { name: tileName(tile) });
-  setStatus(on ? `★ ${tileName(tile)} is a favorite` : `${tileName(tile)} is no longer a favorite`, 3000);
+  const meta = Favorites.tierMeta(tile.favTier);
+  logUi('info', on ? 'favorite added' : 'favorite removed', { name: tileName(tile), tier: tile.favTier });
+  setStatus(on ? `${meta.icon} ${tileName(tile)} is a ${meta.name.toLowerCase()}` : `${tileName(tile)} is no longer a favorite`, 3000);
+}
+function setFavoriteTier(tile, tier, { quiet = false } = {}) {
+  if (!viewMayEdit() || tile.type === 'text' || tile.type === 'line') return;
+  const next = Favorites.tierOf(tier);
+  tile.favorite = true;
+  tile.favTier = next;
+  paintFavorite(tile);
+  if (quiet) return;
+  const meta = Favorites.tierMeta(next);
+  logUi('info', 'favorite tier changed', { name: tileName(tile), tier: next });
+  setStatus(`${meta.icon} ${tileName(tile)} → ${meta.name}`, 2500);
 }
 // The list is redrawn once per tick at most, whatever changed (a star, a removed tile, a session).
 // The timer lives on the function: updateChrome can run before this part of the file has.
@@ -12047,9 +12079,9 @@ function deleteFavFolder(f) {
   repaintFavorites();
   setStatus(`Folder ${f.name} removed${members.length ? `; its ${members.length} favorite${members.length === 1 ? ' is' : 's are'} still starred` : ''}`, 4000);
 }
-// fly to show every tile in a folder at once
-function focusFolder(f) {
-  const members = tiles.filter((t) => t.favorite && t.favFolder === f.id);
+// fly to show every tile in a folder at once (respects active tier filter when provided)
+function focusFolder(f, minTier = 1) {
+  const members = tiles.filter((t) => t.favorite && t.favFolder === f.id && Favorites.tierOf(t) >= minTier);
   if (!members.length) { setStatus(`${f.name} is empty: drag favorites onto it`, 2500); return; }
   if (members.length === 1) { focusTile(members[0]); return; }
   if (isBoard()) {
@@ -12061,9 +12093,10 @@ function focusFolder(f) {
     members[0].el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
   }
   for (const t of members) pulseTile(t);
-  setStatus(`★ ${f.name}: ${members.length} favorites`, 2500);
+  const label = minTier >= 3 ? ' top picks' : minTier >= 2 ? ' special favorites' : ' favorites';
+  setStatus(`★ ${f.name}: ${members.length}${label}`, 2500);
 }
-// A small menu (right-click a favorite's name, or a tile's star): which folder it goes in.
+// A small menu (right-click a favorite's name, or a tile's star): tier & folder.
 let favMenuEl = null;
 function closeFavMenu() { if (favMenuEl) { favMenuEl.remove(); favMenuEl = null; } }
 function openFavMenu(tile, x, y) {
@@ -12080,6 +12113,20 @@ function openFavMenu(tile, x, y) {
     return b;
   };
   const head = document.createElement('div'); head.className = 'fav-menu-head'; head.textContent = tileName(tile); m.appendChild(head);
+  // Tier selector row at top of menu
+  const curTier = tile.favorite ? Favorites.tierOf(tile) : 0;
+  const tierBar = document.createElement('div');
+  tierBar.className = 'fav-menu-tiers';
+  for (const tm of Favorites.TIERS) {
+    const tb = document.createElement('button');
+    tb.type = 'button';
+    tb.className = 'fav-menu-tier' + (curTier === tm.tier ? ' on' : '');
+    tb.textContent = `${tm.icon} ${tm.name}`;
+    tb.title = `Mark as ${tm.name}`;
+    tb.addEventListener('click', (e) => { e.stopPropagation(); closeFavMenu(); setFavoriteTier(tile, tm.tier); });
+    tierBar.appendChild(tb);
+  }
+  m.appendChild(tierBar);
   for (const f of favFolders) {
     const b = add(f.name, tile.favorite && tile.favFolder === f.id, () => setTileFolder(tile, f.id));
     const sw = document.createElement('span'); sw.className = 'fav-swatch'; sw.style.background = f.color; b.prepend(sw);
@@ -12133,12 +12180,33 @@ function renameFolderInline(f, nameEl) {
   input.addEventListener('blur', () => finish(true));
   for (const ev of ['pointerdown', 'click', 'dblclick']) input.addEventListener(ev, (e) => e.stopPropagation());
 }
+let favMinTier = 1; // 1 = All, 2 = Special+ (★★ & 👑), 3 = Top Pick only (👑)
+for (const btn of sbEl.querySelectorAll('.fav-filter-btn')) {
+  btn.addEventListener('click', () => {
+    const next = Favorites.tierOf(btn.dataset.minTier);
+    if (favMinTier === next) return;
+    favMinTier = next;
+    renderFavorites();
+  });
+}
 function favRow(f) {
   const row = document.createElement('div');
+  const tier = Favorites.tierOf(f);
+  const meta = Favorites.tierMeta(tier);
   row.className = 'fav-row';
-  row.title = `${f.name}\nClick: show it on the board. Drag onto a folder, or right-click, to file it.`;
+  row.dataset.favTier = String(tier);
+  row.title = `${f.name} (${meta.name})\nClick: show it on the board. Click ${meta.icon} to change tier. Drag onto a folder or right-click to file it.`;
   row.draggable = true;
-  const star = document.createElement('span'); star.className = 'fav-star'; star.textContent = '★';
+  const star = document.createElement('button');
+  star.type = 'button';
+  star.className = 'fav-star';
+  star.textContent = meta.icon;
+  star.title = `${meta.name} — click to cycle tier (★ → ★★ → 👑)`;
+  star.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const t = tileById(f.id);
+    if (t) setFavoriteTier(t, Favorites.nextTier(t.favTier));
+  });
   const name = document.createElement('span'); name.className = 'fav-name'; name.textContent = f.name;
   row.append(star, name);
   if (f.kind) { const k = document.createElement('span'); k.className = 'fav-kind'; k.textContent = f.kind; row.append(k); }
@@ -12158,15 +12226,35 @@ function renderFavorites() {
   const typing = document.activeElement;
   if (typing && typing.classList.contains('fav-rename') && list.contains(typing)) return; // not while a name is being typed (its blur redraws)
   const all = tiles.filter((t) => t.favorite && t.type !== 'text' && t.type !== 'line');
-  const items = all.map((t) => ({ id: t.id, name: tileName(t), kind: favKind(t), folder: t.favFolder || null }));
+  const allItems = all.map((t) => ({ id: t.id, name: tileName(t), kind: favKind(t), folder: t.favFolder || null, tier: Favorites.tierOf(t) }));
+  const specialCount = allItems.filter((it) => it.tier >= 2).length;
+  const topCount = allItems.filter((it) => it.tier >= 3).length;
+  const items = Favorites.filterByMinTier(allItems, favMinTier);
+  const filtering = favMinTier > 1;
   sbEl.querySelector('.sb-tabs .fav-count').textContent = all.length ? String(all.length) : '';
   // btnFavs.textContent = all.length ? `★ Favorites (${all.length})` : '★ Favorites'; // DISABLED (Mark, 2026-11-15): an icon button now
   btnFavs.dataset.count = all.length ? String(all.length) : ''; // (a small number on the star)
   btnFavs.classList.toggle('has-favs', all.length > 0);
+  // Update tier filter pills & counts
+  const filterBar = sbEl.querySelector('.fav-filter');
+  if (filterBar) {
+    filterBar.hidden = !all.length;
+    const counts = { 1: allItems.length, 2: specialCount, 3: topCount };
+    for (const btn of filterBar.querySelectorAll('.fav-filter-btn')) {
+      const mt = Favorites.tierOf(btn.dataset.minTier);
+      btn.classList.toggle('active', mt === favMinTier);
+      const cEl = btn.querySelector('.fav-filter-cnt');
+      if (cEl) cEl.textContent = counts[mt] ? String(counts[mt]) : '';
+    }
+  }
+  const filterEmpty = sbEl.querySelector('.fav-filter-empty');
+  const baseNote = sbEl.querySelector('.fav-note');
+  if (filterEmpty) filterEmpty.hidden = !(all.length > 0 && filtering && items.length === 0);
+  if (baseNote) baseNote.hidden = all.length > 0;
   list.textContent = '';
   list.classList.toggle('has-folders', favFolders.length > 0);
   sbEl.querySelector('.fav-help').hidden = !all.length;
-  for (const sec of Favorites.sections(items, favFolders)) {
+  for (const sec of Favorites.sections(items, favFolders, { hideEmpty: filtering })) {
     const f = sec.folder;
     if (!f && !favFolders.length) { for (const it of sec.items) list.appendChild(favRow(it)); continue; } // no folders: the plain list
     const box = document.createElement('div');
@@ -12190,7 +12278,7 @@ function renderFavorites() {
     head.appendChild(cnt);
     if (f) {
       head.title = `${f.name}\nClick: show all of it on the board. Double-click the name to rename it.`;
-      head.addEventListener('click', () => focusFolder(f));
+      head.addEventListener('click', () => focusFolder(f, favMinTier));
       nm.addEventListener('dblclick', (e) => { e.stopPropagation(); renameFolderInline(f, nm); });
       const ren = document.createElement('button'); ren.className = 'fav-fbtn'; ren.textContent = '✎'; ren.title = 'Rename';
       ren.addEventListener('click', (e) => { e.stopPropagation(); renameFolderInline(f, head.querySelector('.fav-fname')); });
@@ -13418,7 +13506,7 @@ function applySnapshot(msg) {
     favFolders = Favorites.folders(msg.favFolders);
     for (const rec of msg.videos || []) {
       const t = rec && tileById(rec.id);
-      if (t) { t.favorite = Favorites.fromRecord(rec); t.favFolder = t.favorite ? Favorites.folderOf(rec, favFolders) : null; paintFavorite(t); } // ring and its folder's colour
+      if (t) { t.favorite = Favorites.fromRecord(rec); t.favFolder = t.favorite ? Favorites.folderOf(rec, favFolders) : null; t.favTier = t.favorite ? Favorites.tierOf(rec) : 1; paintFavorite(t); } // ring, tier, and its folder's colour
     }
     // each tile's volume and mute as main has them (not one this view changed a moment ago and
     // main has not heard about yet)

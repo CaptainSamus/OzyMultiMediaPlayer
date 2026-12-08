@@ -1216,10 +1216,23 @@ function getUpdater() {
       updater.autoDownload = false;
       updater.autoInstallOnAppQuit = true;
       updater.allowPrerelease = allowPrerelease(readSettings());
-      updater.on('update-available', (info) => { log('info', 'update available', { version: info.version }); toWin({ kind: 'available', version: info.version, notes: typeof info.releaseNotes === 'string' ? info.releaseNotes.slice(0, 500) : '' }); });
+      const displayUpdateVersion = (info) => {
+        const candidates = [
+          info && info.tag,
+          info && info.releaseName,
+          info && info.path,
+          ...(Array.isArray(info && info.files) ? info.files.map((f) => f && f.url) : []),
+        ];
+        for (const c of candidates) {
+          const m = typeof c === 'string' && c.match(/\bv?(\d+\.\d+\.\d+\.\d+)\b/);
+          if (m) return m[1];
+        }
+        return (info && info.version) || '';
+      };
+      updater.on('update-available', (info) => { const ver = displayUpdateVersion(info); log('info', 'update available', { version: ver, semver: info.version }); toWin({ kind: 'available', version: ver, notes: typeof info.releaseNotes === 'string' ? info.releaseNotes.slice(0, 500) : '' }); });
       updater.on('update-not-available', () => { log('info', 'update: already newest', { version: appVersion() }); toWin({ kind: 'none', version: appVersion() }); });
       updater.on('download-progress', (p) => toWin({ kind: 'progress', percent: Math.round(p.percent) }));
-      updater.on('update-downloaded', (info) => { updateReady = true; log('info', 'update downloaded, ready to install', { version: info.version }); toWin({ kind: 'ready', version: info.version }); });
+      updater.on('update-downloaded', (info) => { const ver = displayUpdateVersion(info); updateReady = true; log('info', 'update downloaded, ready to install', { version: ver, semver: info.version }); toWin({ kind: 'ready', version: ver }); });
       updater.on('error', (err) => { logError('update', err); toWin({ kind: 'error', message: String(err && err.message || err).slice(0, 200) }); });
     } catch (e) { logError('electron-updater could not start', e); updater = null; }
   }
