@@ -214,6 +214,7 @@ function updateChrome() {
   if (typeof updateBoardName === 'function') updateBoardName(); // (the name in the top-left panel)
   refreshToolbarToggles();
   scheduleFavorites(); // a tile came or went: the Favorites list follows
+  try { scheduleTagsRender(); } catch {}
 }
 
 const isBoard = () => layout.mode === 'board';
@@ -313,6 +314,7 @@ function applyTileLoop(t) {
   const on = !!t.loop && !loopOverridden(t);
   if (t.video) t.video.loop = on;
   const b = t.el.querySelector('.loop');
+  if (!b) return;
   b.classList.toggle('toggled', !!t.loop);
   b.classList.toggle('overridden', loopOverridden(t));
   b.title = loopOverridden(t) ? 'Loop this video (L). Off while its group is synced: the group\'s Sync / Loop is in charge.' : 'Loop this video (L)';
@@ -1505,8 +1507,8 @@ function placeSyncBars() {
     fillSyncBar(g, sb);
     const c = syncBarCenter(g, box), w = sb.el.offsetWidth, h = sb.el.offsetHeight;
     const sx = r.left + board.panX + c.x * z, sy = r.top + board.panY + c.y * z;
-    sb.el.style.left = Math.round(clamp(sx - w / 2, 8, vw - w - 8)) + 'px';
-    sb.el.style.top = Math.round(clamp(sy - h / 2, 8, vh - h - 8)) + 'px';
+    sb.el.style.left = Math.round(clamp(sx - w / 2, r.left + 8, Math.max(r.left + 8, r.right - w - 8))) + 'px';
+    sb.el.style.top = Math.round(clamp(sy - h / 2, r.top + 8, Math.max(r.top + 8, r.bottom - h - 8))) + 'px';
   }
   try { clearSelBarOfSyncBars(); } catch {}
 }
@@ -3618,7 +3620,13 @@ function attachTileDrag(tile) {
     if (e.defaultPrevented || !isBoard() || IS_VIEW || !tile.board) return;
     if (e.target.closest('input, select, textarea, iframe')) return;
     e.preventDefault(); e.stopPropagation();
-    showRowMenu(e, [...stackMenuItems(tile), lockMenuItem(tile), ['Remove', () => removeTile(tile)]]);
+    const items = [...stackMenuItems(tile), lockMenuItem(tile), ['Remove', () => removeTile(tile)]];
+    if (tile.type !== 'text' && tile.type !== 'line') {
+      const rmFrame = removeFromFrameMenuItem(tile);
+      if (rmFrame) items.unshift(rmFrame);
+      items.unshift(tagMenuItem(tile));
+    }
+    showRowMenu(e, items);
   });
   // a locked tile has its own short menu, ahead of every other one on it (capture: before them)
   el.addEventListener('contextmenu', (e) => {
@@ -3636,6 +3644,7 @@ function attachTileDrag(tile) {
     if (tile.frame && !IS_VIEW && !e.target.closest('.frame-title')) return; // inside a frame too (its title moves it)
     if (tile.calendar && !IS_VIEW && !e.target.closest('.cal-head')) return; // inside a calendar too (its header moves it)
     if (!fromNearHit && tile.editing && e.target.closest('.text-body')) return; // put the caret, don't drag the tile
+    if (!fromNearHit && tile.gdocEditing && e.target.closest('.gdoc-body')) return; // editing live inside a Google Doc
     if (!fromNearHit && e.target.closest('.lt-ed, .lt-grip')) return; // (a bookmark block's cell being typed in, or a column divider, too)
     if (!fromNearHit && e.target.closest('.td-edit[contenteditable="plaintext-only"]')) return; // (and a to-do list's words)
     if (fromNearHit) e.stopPropagation();
@@ -3754,6 +3763,17 @@ function attachTileDrag(tile) {
         layoutTile(t);
       }
       if (board.linked && !ev.altKey) resolveOverlaps(movingSet);
+      // Blender-style Tag Frame live elastic expand & shrink while dragging any member tile
+      if (!group.some((t) => t.frame)) {
+        const liveFrames = new Set();
+        for (const t of group) {
+          if (t.frameId) {
+            const f = tileById(t.frameId);
+            if (f && f.frame && f.frame.tag && f.board) liveFrames.add(f);
+          }
+        }
+        for (const f of liveFrames) fitTagFrame(f, { pushOthers: true });
+      }
       lastDragAlt = !!ev.altKey;
       updateTextToolbar();
     };
@@ -3770,6 +3790,29 @@ function attachTileDrag(tile) {
       if (moving) {
         if (!lastDragAlt && group.length && !group.some((t) => t.calendar || t.frame)) {
           applyCalendarStackAfterDrag(group, startPos);
+        }
+        // Adopt any free tile dropped inside a Tag Frame, and re-fit all affected Tag Frames
+        if (!group.some((t) => t.frame)) {
+          const affected = new Set();
+          for (const t of group) {
+            if (!t.board || t.type === 'text' || t.type === 'line') continue;
+            if (t.frameId) {
+              const f = tileById(t.frameId);
+              if (f && f.frame && f.frame.tag) affected.add(f);
+              continue;
+            }
+            const cx = t.board.x + t.board.w / 2, cy = t.board.y + t.board.h / 2;
+            for (const f of frameTiles()) {
+              if (!f.frame || !f.frame.tag || !f.board) continue;
+              const fb = f.board;
+              if (cx > fb.x && cx < fb.x + fb.w && cy > fb.y && cy < fb.y + fb.h) {
+                attachToTagFrame(t, f);
+                affected.add(f);
+                break;
+              }
+            }
+          }
+          for (const f of affected) fitTagFrame(f, { pushOthers: true });
         }
         finishRects(undoEntry);
         for (const t of group) t.el.classList.remove('dragging');
@@ -3862,81 +3905,127 @@ function startSwapDrag(tile, members, e) {
 
 // ---------- board: pan the view / lasso ----------
 
+let activePanCancel = null;
 function startPan(e) {
   e.preventDefault();
-  try { grid.setPointerCapture(e.pointerId); } catch {}
-  const ox = e.clientX - board.panX, oy = e.clientY - board.panY;
+  if (activePanCancel) activePanCancel();
+  if (grid.scrollLeft || grid.scrollTop) { grid.scrollLeft = 0; grid.scrollTop = 0; }
+  const pid = e.pointerId;
+  const btn = e.button;
+  try { grid.setPointerCapture(pid); } catch {}
+  let lastX = e.clientX, lastY = e.clientY;
   document.body.classList.add('panning');
-  const onMove = (ev) => { board.panX = ev.clientX - ox; board.panY = ev.clientY - oy; applyBoardView(); };
+  const onMove = (ev) => {
+    if (ev.pointerId !== pid) return;
+    if (btn === 1 && !(ev.buttons & 4)) { onUp(); return; }
+    if (btn === 0 && !(ev.buttons & 1)) { onUp(); return; }
+    const dx = ev.clientX - lastX, dy = ev.clientY - lastY;
+    lastX = ev.clientX; lastY = ev.clientY;
+    if (!dx && !dy) return;
+    board.panX += dx; board.panY += dy;
+    applyBoardView();
+  };
   let ended = false;
   const onUp = () => {
     if (ended) return;
     ended = true;
+    if (activePanCancel === onUp) activePanCancel = null;
     activeInteractions.delete(onUp);
     grid.removeEventListener('pointermove', onMove);
     grid.removeEventListener('pointerup', onUp);
     grid.removeEventListener('pointercancel', onUp);
+    grid.removeEventListener('lostpointercapture', onUp);
+    try { if (grid.hasPointerCapture(pid)) grid.releasePointerCapture(pid); } catch {}
     document.body.classList.remove('panning');
   };
+  activePanCancel = onUp;
   grid.addEventListener('pointermove', onMove);
   grid.addEventListener('pointerup', onUp);
   grid.addEventListener('pointercancel', onUp);
+  grid.addEventListener('lostpointercapture', onUp);
   activeInteractions.add(onUp);
 }
 
 function startLasso(e, lockedHit = null) {
   e.preventDefault();
-  try { grid.setPointerCapture(e.pointerId); } catch {}
+  const pid = e.pointerId;
+  try { grid.setPointerCapture(pid); } catch {}
   const r = gridRect();
   const x0 = e.clientX - r.left, y0 = e.clientY - r.top;
   const additive = e.shiftKey;
   const before = additive ? new Set(selection) : new Set();
   if (!additive) clearSelection();
   let dragged = false;
-  const onMove = (ev) => {
-    const x1 = ev.clientX - r.left, y1 = ev.clientY - r.top;
-    if (!dragged && Math.hypot(x1 - x0, y1 - y0) < 3) return;
-    dragged = true;
-    const left = Math.min(x0, x1), top = Math.min(y0, y1);
-    const w = Math.abs(x1 - x0), h = Math.abs(y1 - y0);
+  let curX = x0, curY = y0;
+  let rafId = 0;
+  // Pre-collect candidate tiles once at lasso start so pointermove does zero layout/DOM thrashing
+  const candidates = [];
+  for (const t of tiles) {
+    if (!t.board || t.locked) continue;
+    candidates.push(t);
+  }
+  const applyLassoFrame = () => {
+    rafId = 0;
+    const left = Math.min(x0, curX), top = Math.min(y0, curY);
+    const w = Math.abs(curX - x0), h = Math.abs(curY - y0);
     marqueeEl.style.left = left + 'px'; marqueeEl.style.top = top + 'px';
     marqueeEl.style.width = w + 'px'; marqueeEl.style.height = h + 'px';
     marqueeEl.hidden = false;
-    // select every tile the rectangle touches
+    // select every tile the rectangle touches (pure math + minimal classList diff; no toolbar/layout reflow mid-drag)
     const a = toCanvas(left + r.left, top + r.top);
     const b = toCanvas(left + w + r.left, top + h + r.top);
     const hits = new Set();
-    for (const t of tiles) {
-      if (!t.board || t.locked) continue; // (the lasso leaves locked tiles out)
+    for (const t of candidates) {
       const B = t.board;
-      // (a tile the whole lasso lies inside is what it was drawn on, a background: not taken)
       if (B.x <= a.x && B.y <= a.y && B.x + B.w >= b.x && B.y + B.h >= b.y) continue;
-      // (a frame only when all of it is inside the lasso, as in Miro; calendars select when touched
-      // from outside, while the enclosing check above still skips a calendar you draw a lasso inside)
-      // if ((t.frame || t.calendar) && !(B.x >= a.x && B.y >= a.y && B.x + B.w <= b.x && B.y + B.h <= b.y)) continue;
       if (t.frame && !(B.x >= a.x && B.y >= a.y && B.x + B.w <= b.x && B.y + B.h <= b.y)) continue;
       if (B.x < b.x && B.x + B.w > a.x && B.y < b.y && B.y + B.h > a.y) hits.add(t);
     }
-    // a sticky group is lassoed as one
     for (const t of [...hits]) if (t.group && t.group.sticky) for (const m of t.group.members) if (!m.locked) hits.add(m);
-    for (const t of tiles) if (t.board) setSelected(t, hits.has(t) || before.has(t));
+    for (const t of candidates) {
+      const want = hits.has(t) || before.has(t);
+      const has = selection.has(t);
+      if (want !== has) {
+        if (want) selection.add(t); else selection.delete(t);
+        t.el.classList.toggle('selected', want);
+      }
+    }
+  };
+  const onMove = (ev) => {
+    if (ev.pointerId !== pid) return;
+    curX = ev.clientX - r.left; curY = ev.clientY - r.top;
+    if (!dragged) {
+      if (Math.hypot(curX - x0, curY - y0) < 3) return;
+      dragged = true;
+      document.body.classList.add('tile-dragging'); // hide floating bars while lassoing
+    }
+    if (!rafId) rafId = requestAnimationFrame(applyLassoFrame);
   };
   let ended = false;
   const onUp = () => {
     if (ended) return;
     ended = true;
+    if (rafId) { cancelAnimationFrame(rafId); applyLassoFrame(); }
     activeInteractions.delete(onUp);
     grid.removeEventListener('pointermove', onMove);
     grid.removeEventListener('pointerup', onUp);
     grid.removeEventListener('pointercancel', onUp);
+    grid.removeEventListener('lostpointercapture', onUp);
+    try { if (grid.hasPointerCapture(pid)) grid.releasePointerCapture(pid); } catch {}
+    document.body.classList.remove('tile-dragging');
     marqueeEl.hidden = true;
-    if (dragged) selectionStatus();
-    // a click (no drag) on a locked tile selects it, so it can be unlocked
-    else if (lockedHit && tiles.includes(lockedHit)) { if (additive) setSelected(lockedHit, !before.has(lockedHit)); else selectOnly(lockedHit); }
+    if (dragged) {
+      syncActiveFromSelection();
+      updateTextToolbar();
+      selectionStatus();
+    } else if (lockedHit && tiles.includes(lockedHit)) {
+      if (additive) setSelected(lockedHit, !before.has(lockedHit)); else selectOnly(lockedHit);
+    }
   };
   grid.addEventListener('pointermove', onMove);
   grid.addEventListener('pointerup', onUp);
   grid.addEventListener('pointercancel', onUp);
+  grid.addEventListener('lostpointercapture', onUp);
   activeInteractions.add(onUp);
 }
 
@@ -3998,8 +4087,9 @@ grid.addEventListener('contextmenu', (e) => {
     [(settings && settings.wheelZoom ? '☑' : '☐') + ' Scroll wheel zooms', () => setWheelZoom(!(settings && settings.wheelZoom)), IS_VIEW], // (2026-11-30; on as standard)
   ]);
 });
-// stop Chromium's middle-click autoscroll from fighting the pan
-grid.addEventListener('mousedown', (e) => { if (isBoard() && e.button === 1) e.preventDefault(); });
+// stop Chromium's middle-click autoscroll / auxclick from fighting the pan (capture so child tiles can't bypass it)
+grid.addEventListener('mousedown', (e) => { if (isBoard() && e.button === 1) e.preventDefault(); }, true);
+grid.addEventListener('auxclick', (e) => { if (isBoard() && e.button === 1) e.preventDefault(); }, true);
 
 // One wheel notch zooms 8 %, and a single event counts at most three notches, so a fast flick
 // can't throw the view across the range. A trackpad sends small deltas and gets proportionally
@@ -4015,6 +4105,7 @@ grid.addEventListener('wheel', (e) => {
   const wheelZooms = !!(settings && settings.wheelZoom) && !e.shiftKey;
   if (isBoard()) {
     e.preventDefault();
+    if (document.body.classList.contains('panning')) return; // ignore accidental wheel/tilt ticks while middle-mouse panning
     if (e.ctrlKey || wheelZooms || (board.hand && !e.shiftKey)) {
       zoomAt(board.zoom * wheelZoomFactor(e), e.clientX, e.clientY);
     } else {
@@ -4761,8 +4852,16 @@ function removeTile(tile, { record = true } = {}) {
       tile.video.load();
     } catch {}
   }
+  const oldFrameId = tile.frameId || null;
+  if (tile.frame) {
+    for (const c of tiles) if (c.frameId === tile.id) c.frameId = null;
+  }
   if (tile.destroy) tile.destroy();
   tile.el.remove();
+  if (oldFrameId) {
+    const pf = tileById(oldFrameId);
+    if (pf && pf.frame && pf.frame.tag) fitTagFrame(pf, { pushOthers: false });
+  }
   if (tile.todo && tile.todo.dueDate) scheduleRefreshCalendars();
   updateChrome();
   markOnBoard();
@@ -5317,6 +5416,8 @@ function addImageTile(filePath, state = {}, at = null) {
     if (!isBoard() || IS_VIEW) return;
     e.preventDefault(); e.stopPropagation();
     showRowMenu(e, [
+      tagMenuItem(tile),
+      ...(removeFromFrameMenuItem(tile) ? [removeFromFrameMenuItem(tile)] : []),
       ['Crop…', () => beginCrop(tile)],
       [tile.crop && tile.crop.guessed ? 'Reset crop (Miro\'s crop position was guessed)' : 'Reset crop', () => resetCrop(tile), !tile.crop],
       ...stackMenuItems(tile),
@@ -5966,8 +6067,16 @@ rotHandle.addEventListener('dblclick', (e) => {
 // double-click the title to rename it. The ▣ Frames menu lists them and flies to one; Present steps
 // through them in order (← → or Page Up / Down, Esc ends).
 function setFrame(tile, frame) {
-  tile.frame = frame ? { title: String(frame.title || '').slice(0, 200) } : null;
+  const tag = frame && frame.tag ? Tags.clean(frame.tag) : '';
+  const color = frame && frame.color ? frame.color : (tag ? Tags.colorFor(tag) : '');
+  tile.frame = frame ? { title: String(frame.title || '').slice(0, 200), ...(tag ? { tag } : {}), ...(color ? { color } : {}) } : null;
   tile.el.classList.toggle('is-frame', !!tile.frame);
+  tile.el.classList.toggle('tag-frame', !!(tile.frame && tile.frame.tag));
+  if (tile.frame && tile.frame.tag) {
+    tile.el.style.setProperty('--tag-c', tile.frame.color || Tags.colorFor(tile.frame.tag));
+  } else {
+    tile.el.style.removeProperty('--tag-c');
+  }
   let pin = tile.el.querySelector(':scope > .frame-title-pin');
   if (!tile.frame) { if (pin) pin.remove(); return; }
   if (!pin) {
@@ -5980,9 +6089,14 @@ function setFrame(tile, frame) {
   pin.firstChild.textContent = tile.frame.title || 'Frame';
 }
 const frameTiles = () => tiles.filter((t) => t.frame && t.board);
-// what a frame holds: every unlocked tile whose middle is inside it
+// what a frame holds: for a Blender-style Tag Frame, its explicitly bound members (t.frameId === f.id);
+// for a regular frame, every unlocked tile whose middle is inside it
 function frameContents(f) {
   const b = f.board;
+  if (f.frame && f.frame.tag) {
+    const bound = tiles.filter((t) => t !== f && t.board && !t.locked && t.frameId === f.id);
+    if (bound.length) return bound;
+  }
   return tiles.filter((t) => t !== f && t.board && !t.locked && (() => { const cx = t.board.x + t.board.w / 2, cy = t.board.y + t.board.h / 2; return cx > b.x && cx < b.x + b.w && cy > b.y && cy < b.y + b.h; })());
 }
 // the frame a press landed on, when it was on the frame itself and not its title
@@ -6120,7 +6234,7 @@ findBox.append(findInput, findCount);
 findBox.addEventListener('pointerdown', (e) => e.stopPropagation());
 grid.appendChild(findBox);
 let findHits = [], findAt = -1;
-const findText = (t) => (t.type === 'text' ? (t.frame ? t.frame.title + ' ' : '') + t.text : t.type === 'line' ? '' : (t.title || '') + ' ' + basename(t.path || ''));
+const findText = (t) => (t.type === 'text' ? (t.frame ? t.frame.title + ' ' : '') + t.text : t.type === 'line' ? '' : (t.title || '') + ' ' + basename(t.path || '')) + (t.tags && t.tags.length ? ' ' + Tags.searchText(t.tags) : '');
 function runFind() {
   const q = findInput.value.trim().toLowerCase();
   findHits = q ? tiles.filter((t) => t.board && findText(t).toLowerCase().includes(q)).sort((a, b) => (a.board.y - b.board.y) || (a.board.x - b.board.x)) : [];
@@ -6283,6 +6397,7 @@ const ICON_PATHS = {
   frame: 'M8 3v18M16 3v18M3 8h18M3 16h18',
   folders: 'M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z',
   star: 'M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8-4.3-4.1 5.9-.9z',
+  tag: 'M20.6 13.4l-7.2 7.2a2 2 0 0 1-2.8 0L3 13V3h10l7.6 7.6a2 2 0 0 1 0 2.8zM7.5 7.5h.01',
   play: 'M8 5v14l11-7z',
   pause: 'M8 5h3v14H8zM13 5h3v14h-3z',
   loop: 'M17 2l3 3-3 3M3 11V9a4 4 0 0 1 4-4h13M7 22l-3-3 3-3M21 13v2a4 4 0 0 1-4 4H4',
@@ -6373,6 +6488,7 @@ const SEL_ACTIONS = [
   ['front', 'Bring to front (PgUp)', () => stackToFront(null), (l) => l.length > 0],
   ['back', 'Send to back (PgDn)', () => stackToBack(null), (l) => l.length > 0],
   ['lock', 'Lock / unlock (Ctrl+Shift+L)', () => toggleLock(null), (l) => l.length > 0],
+  ['tag', 'Tags… (organize & search by tag)', () => { const list = selPicked().filter((t) => t.type !== 'text' && t.type !== 'line'); if (list.length) openTagPopover(list); }, (l) => l.some((t) => t.type !== 'text' && t.type !== 'line')],
   ['crop', 'Crop the picture', () => { const t = selPicked()[0]; if (t) beginCrop(t); }, (l) => l.length === 1 && l[0].type === 'image' && !l[0].locked],
   ['copy', 'Duplicate (Ctrl+D)', () => duplicateSelection(), (l) => l.some((t) => !t.locked)],
   ['frame', 'Put a frame around them', () => addFrame({ aroundSelection: true }), (l) => l.length > 0],
@@ -6402,8 +6518,8 @@ function updateSelBar() {
   const g = grid.getBoundingClientRect();
   if (y < g.top + 56) y = bottom + 10; // (under the top panels: below the selection instead)
   const x = (left + right) / 2 - r.width / 2;
-  selBar.style.left = Math.max(8, Math.min(x, document.documentElement.clientWidth - r.width - 8)) + 'px';
-  selBar.style.top = Math.max(8, Math.min(y, document.documentElement.clientHeight - r.height - 8)) + 'px';
+  selBar.style.left = Math.max(g.left + 8, Math.min(x, g.right - r.width - 8)) + 'px';
+  selBar.style.top = Math.max(g.top + 8, Math.min(y, g.bottom - r.height - 8)) + 'px';
   try { clearSelBarOfSyncBars(); } catch {} // (above a synced group's play bar, not over it)
 }
 
@@ -9513,7 +9629,7 @@ const MEDIA_KINDS = { file: 'Video', image: 'Picture', sequence: 'Sequence', you
 let mediaPanel = null;
 const mediaKind = (t) => (t.type == null ? 'file' : MEDIA_KINDS[t.type] ? t.type : null); // (a local video's tile has no type)
 const mediaTiles = () => tiles.filter((t) => mediaKind(t));
-const mediaSearchText = (t) => `${tileName(t)} ${t.title || ''} ${t.path ? t.path.replace(/[\\/]+/g, ' ') : ''} ${t.url || ''}`.toLowerCase();
+const mediaSearchText = (t) => `${tileName(t)} ${t.title || ''} ${t.path ? t.path.replace(/[\\/]+/g, ' ') : ''} ${t.url || ''} ${t.tags && t.tags.length ? Tags.searchText(t.tags) : ''}`.toLowerCase();
 function mediaThumb(t, img) {
   const k = mediaKind(t);
   const fail = () => img.classList.add('none');
@@ -10879,7 +10995,7 @@ function clearAll() {
   if (!viewMayEdit()) return; // (removeTile refuses in a view: the loop below would never end)
   while (tiles.length) removeTile(tiles[tiles.length - 1], { record: false });
   zTop = 1; zBottom = 0; // a new scene starts a new stack
-  favFolders = []; scheduleFavorites(); // a new scene has no favorite folders
+  favFolders = []; scheduleFavorites(); try { scheduleTagsRender(); } catch {} // a new scene has no favorite folders
   undoStack.clear();
   clearTimeout(rowTimer); rowEntry = null;
   layout.quality = 'full'; syncQualityRadios(); // a new scene starts at full resolution
@@ -11108,10 +11224,15 @@ function collectSession() {
     masterVolume,
     // every record leads with the tile's stable id (v6, additive: older builds ignore it)
     favFolders: favFolders.map((f) => ({ id: f.id, name: f.name, color: f.color, open: f.open !== false })), // the Favorites tab's folders
-    videos: tiles.map((t) => ({ id: t.id, ...(t.rotation ? { rotation: t.rotation } : {}), ...(t.z != null ? { z: t.z } : {}), ...(t.locked ? { locked: true } : {}), ...(t.favorite ? { favorite: true, ...(t.favFolder ? { favFolder: t.favFolder } : {}), ...(Favorites.tierOf(t) > 1 ? { favTier: Favorites.tierOf(t) } : {}) } : {}), ...(t.type === 'line' ? {
+    videos: tiles.map((t) => ({ id: t.id, ...(t.rotation ? { rotation: t.rotation } : {}), ...(t.z != null ? { z: t.z } : {}), ...(t.locked ? { locked: true } : {}), ...(t.frameId ? { frameId: t.frameId } : {}), ...(t.favorite ? { favorite: true, ...(t.favFolder ? { favFolder: t.favFolder } : {}), ...(Favorites.tierOf(t) > 1 ? { favTier: Favorites.tierOf(t) } : {}) } : {}), ...(t.tags && t.tags.length ? { tags: t.tags.slice() } : {}), ...(t.type === 'line' ? {
       // a line: its points (fractions of its box) and look; older builds skip it (no path)
       type: 'line', points: t.points.map((p) => p.slice()), style: { ...t.style },
       ...(t.ends ? { ends: t.ends.map((e) => (e ? { ...e } : null)) } : {}), ...(t.freehand ? { freehand: true } : {}),
+      board: t.board ? { x: t.board.x, y: t.board.y, w: t.board.w, h: t.board.h } : null,
+    } : t.type === 'gdoc' ? {
+      type: 'gdoc', url: t.url, title: t.title || 'Google Doc',
+      ...(t.gdocTheme === 'dark' ? { gdocTheme: 'dark' } : {}),
+      ...(t.gdocZoom && Math.abs(t.gdocZoom - 1) > 0.01 ? { gdocZoom: t.gdocZoom } : {}),
       board: t.board ? { x: t.board.x, y: t.board.y, w: t.board.w, h: t.board.h } : null,
     } : t.type === 'text' ? {
       // a text tile is only its words, its look and its box; older builds skip it (no path)
@@ -11173,6 +11294,8 @@ function collectSession() {
 function buildFromRecord(v) {
   const t = buildTileFromRecord(v);
   if (t && Favorites.fromRecord(v)) { t.favFolder = Favorites.folderOf(v, favFolders); t.favTier = Favorites.tierOf(v); setFavorite(t, true, { quiet: true }); } // starred (and filed) when saved / removed / copied
+  if (t && v && Array.isArray(v.tags) && v.tags.length) { t.tags = Tags.fromRecord(v); paintTags(t); }
+  if (t && v && typeof v.frameId === 'string' && v.frameId) t.frameId = v.frameId;
   // turned on the board (degrees clockwise; 2026-11-06, for Miro imports): drawn turned, about its middle
   if (t) applySavedZ(t, v); // its place in the stack
   if (t && v && v.locked === true) setLocked(t, true, { quiet: true });
@@ -11187,6 +11310,7 @@ function buildTileFromRecord(v) {
   }
   // text: null when the record has no usable board, since text has no gallery form
   if (v.type === 'text') return addTextTile(v);
+  if (v.type === 'gdoc') return typeof v.url === 'string' && GoogleDocs.isGoogleDocUrl(v.url) ? addGoogleDocTile(v.url, { title: v.title, gdocTheme: v.gdocTheme, gdocZoom: v.gdocZoom, savedBoard: v.board, state: v, quiet: true }) : null;
   if (v.type === 'line') return addLineTile(v); // (null without a usable board: lines are board-only too)
   if (v.type === 'sequence') {
     const seq = v.seq;
@@ -11515,6 +11639,9 @@ function placeTileInViewportCenter(t, fallbackAspect = 16 / 9) {
 function addWebUrlToBoard(rawUrl) {
   if (!viewMayEdit()) return false;
   const trimmed = String(rawUrl || '').trim();
+  if (typeof GoogleDocs !== 'undefined' && GoogleDocs.isGoogleDocUrl(trimmed)) {
+    return !!addGoogleDocTile(trimmed);
+  }
   const parsed = WebUrl.parse(trimmed);
   if (!parsed) {
     setStatus('That is not a YouTube or Twitch link I understand', 4000);
@@ -11705,21 +11832,29 @@ function boardTilesInOrder() { return tiles.filter((t) => t.board).sort((a, b) =
 function tidyTargets() {
   const all = boardTilesInOrder().filter((t) => !t.locked); // (locked tiles stay where they are)
   const sel = all.filter((t) => selection.has(t));
-  return sel.length ? { list: sel, scoped: true } : { list: all, scoped: false };
+  // If a single Frame (e.g. a Tag Frame) is selected, tidy everything inside that frame!
+  if (sel.length === 1 && sel[0].frame) {
+    const inside = frameContents(sel[0]).filter((t) => !t.frame && !t.calendar);
+    if (inside.length) return { list: inside, scoped: true, frame: sel[0] };
+  }
+  const nonFrames = sel.filter((t) => !t.frame);
+  if (sel.length && nonFrames.length) return { list: nonFrames, scoped: true, frame: null };
+  return sel.length ? { list: sel, scoped: true, frame: null } : { list: all.filter((t) => !t.frame), scoped: false, frame: null };
 }
 // Fit: every tile the same height. Whole board: the largest that flow-wraps inside the view.
 // Selection: the mean of their current heights, wrapped at the selection's own width, so the
 // rest of the board is untouched (undo = resize).
 function tidyFitToView() {
   // text tiles size themselves from their text, so they sit this one out and keep their own box
-  const { list: targets, scoped } = tidyTargets();
+  const { list: targets, scoped, frame } = tidyTargets();
   const list = targets.filter((t) => !t.freeAspect); if (!list.length) return;
-  const entry = recordResize(list);
+  const entry = recordResize(frame ? tiles.filter((t) => t.board && !t.locked) : list);
   if (scoped) {
     const bb = boardBounds(list);
     const height = list.reduce((s, t) => s + t.board.h, 0) / list.length;
     const rects = Arrange.flowAtHeight(list.map((t) => ({ aspect: t.aspect })), height, bb.w, GAP);
     list.forEach((t, i) => { t.board = { x: bb.minX + rects[i].x, y: bb.minY + rects[i].y, w: rects[i].w, h: rects[i].h }; layoutTile(t); });
+    if (frame && frame.frame && frame.frame.tag) fitTagFrame(frame, { pushOthers: true });
     finishRects(entry); setStatus(`Tidied ${list.length} selected videos`);
     return;
   }
@@ -11732,11 +11867,12 @@ function tidyFitToView() {
 // Grid: sizes kept, ceil(sqrt(n)) columns edge to edge from the block's top-left. Whole board:
 // then frame it. Selection: leave the view alone (undo = move).
 function tidyGrid() {
-  const { list, scoped } = tidyTargets(); if (!list.length) return;
-  const entry = recordMove(list);
+  const { list, scoped, frame } = tidyTargets(); if (!list.length) return;
+  const entry = recordMove(frame ? tiles.filter((t) => t.board && !t.locked) : list);
   const bb = boardBounds(list);
   const rects = Arrange.grid(list.map((t) => ({ w: t.board.w, h: t.board.h })), 0);
   list.forEach((t, i) => { t.board.x = bb.minX + rects[i].x; t.board.y = bb.minY + rects[i].y; layoutTile(t); });
+  if (frame && frame.frame && frame.frame.tag) fitTagFrame(frame, { pushOthers: true });
   finishRects(entry);
   if (scoped) setStatus(`Packed ${list.length} selected videos into a grid`);
   else { fitBoard(); setStatus('Packed into a grid'); }
@@ -11757,12 +11893,13 @@ function tidyAlign() {
 // or shrink by at most settings.tidySlack so neighbours meet edge to edge (Arrange.packBoard has
 // the rules). The block keeps its top-left corner; text tiles sit it out (undo = resize).
 function tidyPack() {
-  const { list: targets, scoped } = tidyTargets();
+  const { list: targets, scoped, frame } = tidyTargets();
   const list = targets.filter((t) => !t.freeAspect); if (!list.length) return;
-  const entry = recordResize(list);
+  const entry = recordResize(frame ? tiles.filter((t) => t.board && !t.locked) : list);
   const bb = boardBounds(list);
   const packed = Arrange.packBoard(list.map((t) => ({ ...t.board })), LINK_GAP, settings.tidySlack);
   list.forEach((t, i) => { const q = packed.rects[i]; t.board = { x: bb.minX + q.x, y: bb.minY + q.y, w: q.w, h: q.h }; layoutTile(t); });
+  if (frame && frame.frame && frame.frame.tag) fitTagFrame(frame, { pushOthers: true });
   finishRects(entry);
   const pct = Math.round(packed.coverage * 100);
   if (scoped) setStatus(`Packed ${list.length} selected videos (${pct}% filled)`); else { fitBoard(); setStatus(`Packed the board (${pct}% filled)`); }
@@ -11852,6 +11989,8 @@ document.getElementById('tidy-compact').addEventListener('click', () => { tidyLi
 document.getElementById('tidy-rows').addEventListener('click', () => { tidyList.hidden = true; tidyRows(); });
 document.getElementById('tidy-fit').addEventListener('click', () => { tidyList.hidden = true; tidyFitToView(); });
 document.getElementById('tidy-grid').addEventListener('click', () => { tidyList.hidden = true; tidyGrid(); });
+const tidyByTagBtn = document.getElementById('tidy-by-tag');
+if (tidyByTagBtn) tidyByTagBtn.addEventListener('click', () => { tidyList.hidden = true; tidyBoardByTags(); });
 // document.getElementById('btn-link').addEventListener('click', () => setLinked(!board.linked)); // (before 2026-11-19)
 document.getElementById('btn-link').addEventListener('click', () => setPushNeighbours(!board.linked));
 document.getElementById('btn-hand').addEventListener('click', () => setHand(!board.hand));
@@ -11908,20 +12047,23 @@ const sidebar = {
   close() { settings.sidebar.open = false; sbEl.hidden = true; sidebar.lit(); saveSettings(); layoutTiles(); },
   // the rail's buttons light up while Sources is open: the folder on Local / YouTube, the star on Favorites
   lit() {
-    const on = !sbEl.hidden, fav = settings.sidebar.tab === 'fav';
-    const f = document.getElementById('btn-sidebar'), s = document.getElementById('btn-favs');
-    if (f) f.classList.toggle('toggled', on && !fav);
+    const on = !sbEl.hidden, fav = settings.sidebar.tab === 'fav', tg = settings.sidebar.tab === 'tags';
+    const f = document.getElementById('btn-sidebar'), s = document.getElementById('btn-favs'), tb = document.getElementById('btn-tags');
+    if (f) f.classList.toggle('toggled', on && !fav && !tg);
     if (s) s.classList.toggle('toggled', on && fav);
+    if (tb) tb.classList.toggle('toggled', on && tg);
   },
   toggle() { settings.sidebar.open ? sidebar.close() : sidebar.open(); },
-  // four tabs: 'local' (folders), 'web' (YouTube / Twitch playlists), 'fav' (starred tiles), and 'reels' (Phone Reels catalogue)
+  // five tabs: 'local' (folders), 'web' (YouTube / Twitch playlists), 'fav' (starred tiles), 'tags' (tag filter & tidy), and 'reels' (Phone Reels catalogue)
   setTab(tab) {
-    settings.sidebar.tab = tab === 'web' || tab === 'fav' || tab === 'reels' ? tab : 'local';
+    settings.sidebar.tab = tab === 'web' || tab === 'fav' || tab === 'tags' || tab === 'reels' ? tab : 'local';
     sbEl.classList.toggle('tab-is-local', settings.sidebar.tab === 'local');
     sbEl.classList.toggle('tab-is-web', settings.sidebar.tab === 'web');
     sbEl.classList.toggle('tab-is-fav', settings.sidebar.tab === 'fav');
+    sbEl.classList.toggle('tab-is-tags', settings.sidebar.tab === 'tags');
     sbEl.classList.toggle('tab-is-reels', settings.sidebar.tab === 'reels');
     if (settings.sidebar.tab === 'fav') renderFavorites();
+    if (settings.sidebar.tab === 'tags') renderTagsSidebar();
     if (settings.sidebar.tab === 'reels') renderReelsCatalogue();
     for (const b of sbEl.querySelectorAll('.sb-tabs button')) b.classList.toggle('active', b.dataset.tab === settings.sidebar.tab);
     sidebar.lit();
@@ -11987,6 +12129,7 @@ function attachFavorite(tile) {
   tile.favorite = !!tile.favorite;
   tile.favTier = Favorites.tierOf(tile);
   paintFavorite(tile);
+  attachTags(tile);
 }
 function paintFavorite(tile) {
   const on = !!tile.favorite;
@@ -12350,6 +12493,540 @@ btnFavs.addEventListener('click', () => {
   sidebar.setTab('fav');
   if (!settings.sidebar.open) sidebar.open();
 });
+
+// ---------- tags (images, videos, Reels, YouTube/Twitch) ----------
+const btnTags = document.getElementById('btn-tags');
+if (btnTags) {
+  btnTags.addEventListener('click', () => {
+    if (settings.sidebar.open && settings.sidebar.tab === 'tags') { sidebar.close(); return; }
+    sidebar.setTab('tags');
+    if (!settings.sidebar.open) sidebar.open();
+  });
+}
+function attachTags(tile) {
+  if (!tile || !tile.el || tile.type === 'text' || tile.type === 'line' || tile.tagBadgesEl) return;
+  const wrap = document.createElement('div');
+  wrap.className = 'tag-badges';
+  tile.el.appendChild(wrap);
+  tile.tagBadgesEl = wrap;
+  tile.tags = Tags.fromRecord(tile);
+  paintTags(tile);
+}
+function paintTags(tile) {
+  if (!tile || tile.type === 'text' || tile.type === 'line') return;
+  if (!tile.tagBadgesEl && tile.el) attachTags(tile);
+  tile.tags = Tags.fromRecord(tile);
+  if (tile.tagBadgesEl) {
+    tile.tagBadgesEl.textContent = '';
+    const maxShow = 4;
+    for (const tag of tile.tags.slice(0, maxShow)) {
+      const pill = document.createElement('span');
+      pill.className = 'tag-pill';
+      pill.style.setProperty('--tag-c', Tags.colorFor(tag));
+      pill.textContent = tag;
+      tile.tagBadgesEl.appendChild(pill);
+    }
+    if (tile.tags.length > maxShow) {
+      const more = document.createElement('span');
+      more.className = 'tag-pill';
+      more.style.setProperty('--tag-c', '#8a8a98');
+      more.textContent = `+${tile.tags.length - maxShow}`;
+      tile.tagBadgesEl.appendChild(more);
+    }
+  }
+  scheduleTagsRender();
+}
+function scheduleTagsRender() {
+  if (IS_VIEW || scheduleTagsRender.timer) return;
+  scheduleTagsRender.timer = setTimeout(() => { scheduleTagsRender.timer = null; renderTagsSidebar(); }, 0);
+}
+function taggableTiles() {
+  return tiles.filter((t) => t && t.type !== 'text' && t.type !== 'line');
+}
+function tagMenuItem(tile) {
+  const list = selection.has(tile) && selection.size > 1
+    ? [...selection].filter((t) => tiles.includes(t) && t.type !== 'text' && t.type !== 'line')
+    : [tile];
+  return [list.length > 1 ? `Add Tag… (${list.length} items)` : 'Add Tag…', () => openTagPopover(list)];
+}
+function addTagsToTiles(list, rawTags) {
+  if (!viewMayEdit()) return;
+  const parsed = Array.isArray(rawTags) ? rawTags.map((x) => Tags.clean(x)).filter(Boolean) : Tags.parseInput(String(rawTags || ''));
+  if (!parsed.length) return;
+  let changed = 0;
+  for (const t of list) {
+    if (!t || t.type === 'text' || t.type === 'line') continue;
+    const prev = Tags.fromRecord(t);
+    const next = Tags.add(prev, parsed);
+    if (next.length !== prev.length) { t.tags = next; paintTags(t); changed++; }
+  }
+  if (changed) setStatus(`Tagged ${changed} item${changed === 1 ? '' : 's'} with ${parsed.map((x) => '#' + x).join(', ')}`, 2500);
+}
+function removeTagFromTiles(list, tag) {
+  if (!viewMayEdit()) return;
+  const clean = Tags.clean(tag);
+  if (!clean) return;
+  let changed = 0;
+  for (const t of list) {
+    if (!t || t.type === 'text' || t.type === 'line') continue;
+    const prev = Tags.fromRecord(t);
+    const next = Tags.remove(prev, clean);
+    if (next.length !== prev.length) { t.tags = next; paintTags(t); changed++; }
+  }
+  if (changed) setStatus(`Removed #${clean} from ${changed} item${changed === 1 ? '' : 's'}`, 2500);
+}
+
+let tagPopEl = null;
+function closeTagPopover() { if (tagPopEl) { tagPopEl.remove(); tagPopEl = null; } }
+function openTagPopover(targetTiles, anchorRect) {
+  if (IS_VIEW) return;
+  const list = (targetTiles || []).filter((t) => t && t.type !== 'text' && t.type !== 'line');
+  if (!list.length) return;
+  closeTagPopover();
+  const pop = document.createElement('div');
+  pop.className = 'tag-pop';
+  pop.addEventListener('pointerdown', (e) => e.stopPropagation());
+  pop.addEventListener('keydown', (e) => { if (e.key === 'Escape') { e.stopPropagation(); closeTagPopover(); } });
+
+  const head = document.createElement('div');
+  head.className = 'tag-pop-head';
+  const title = document.createElement('span');
+  title.textContent = list.length === 1 ? `Tags · ${tileName(list[0]).slice(0, 26)}` : `Tag ${list.length} selected items`;
+  const closeBtn = document.createElement('button');
+  closeBtn.type = 'button'; closeBtn.className = 'tag-pop-close'; closeBtn.textContent = '✕';
+  closeBtn.addEventListener('click', closeTagPopover);
+  head.append(title, closeBtn);
+
+  const form = document.createElement('form');
+  form.className = 'tag-pop-form';
+  const input = document.createElement('input');
+  input.type = 'text'; input.className = 'tag-pop-input';
+  input.placeholder = 'Add tags (e.g. architecture, music)…';
+  input.spellcheck = false;
+  const addBtn = document.createElement('button');
+  addBtn.type = 'submit'; addBtn.className = 'tag-pop-add'; addBtn.textContent = 'Add';
+  form.append(input, addBtn);
+
+  const chipsWrap = document.createElement('div');
+  chipsWrap.className = 'tag-pop-chips';
+
+  const drawChips = () => {
+    chipsWrap.textContent = '';
+    const boardSummary = Tags.summary(taggableTiles());
+    const known = new Set(boardSummary.map((s) => s.tag));
+    const ordered = boardSummary.map((s) => s.tag);
+    for (const s of Tags.SUGGESTED) if (!known.has(s)) ordered.push(s);
+    for (const tag of ordered) {
+      const haveCount = list.filter((t) => Tags.has(t.tags, tag)).length;
+      const allHave = haveCount === list.length;
+      const someHave = haveCount > 0 && !allHave;
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      chip.className = 'tag-chip' + (allHave ? ' on' : someHave ? ' partial' : '');
+      chip.style.setProperty('--tag-c', Tags.colorFor(tag));
+      chip.title = allHave ? `Click to remove #${tag}` : `Click to add #${tag} to ${list.length === 1 ? 'this item' : 'all ' + list.length + ' items'}`;
+      chip.textContent = `#${tag}`;
+      if (allHave) {
+        const x = document.createElement('span'); x.className = 'tag-chip-x'; x.textContent = '×';
+        chip.appendChild(x);
+      }
+      chip.addEventListener('click', () => {
+        if (allHave) removeTagFromTiles(list, tag);
+        else addTagsToTiles(list, [tag]);
+        drawChips();
+      });
+      chipsWrap.appendChild(chip);
+    }
+  };
+
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const parsed = Tags.parseInput(input.value);
+    if (!parsed.length) return;
+    addTagsToTiles(list, parsed);
+    input.value = '';
+    drawChips();
+    input.focus();
+  });
+
+  const sec = document.createElement('div');
+  sec.className = 'tag-pop-sec';
+  sec.textContent = 'Click to toggle tags';
+
+  pop.append(head, form, sec, chipsWrap);
+  drawChips();
+  document.body.appendChild(pop);
+  const pr = pop.getBoundingClientRect();
+  const gr = gridRect();
+  // Anchor directly beside the tagged tile(s): right side if room, else left, else below/above
+  const tileRects = list.filter((t) => t.el && !t.culled).map((t) => t.el.getBoundingClientRect()).filter((r) => r.width > 0 || r.height > 0);
+  let ax, ay;
+  if (tileRects.length) {
+    const box = {
+      left: Math.min(...tileRects.map((r) => r.left)),
+      right: Math.max(...tileRects.map((r) => r.right)),
+      top: Math.min(...tileRects.map((r) => r.top)),
+      bottom: Math.max(...tileRects.map((r) => r.bottom)),
+    };
+    const gap = 10;
+    if (box.right + gap + pr.width <= gr.right - 8) {
+      ax = box.right + gap;
+      ay = box.top;
+    } else if (box.left - gap - pr.width >= gr.left + 8) {
+      ax = box.left - gap - pr.width;
+      ay = box.top;
+    } else {
+      ax = (box.left + box.right) / 2 - pr.width / 2;
+      ay = (box.bottom + gap + pr.height <= gr.bottom - 8) ? box.bottom + gap : box.top - gap - pr.height;
+    }
+  } else if (anchorRect && (anchorRect.left > 0 || anchorRect.top > 0)) {
+    ax = anchorRect.right + 10 <= gr.right - pr.width ? anchorRect.right + 10 : anchorRect.left;
+    ay = anchorRect.top;
+  } else {
+    ax = gr.left + gr.width / 2 - pr.width / 2;
+    ay = gr.top + gr.height / 2 - pr.height / 2;
+  }
+  pop.style.left = Math.round(clamp(ax, gr.left + 8, Math.max(gr.left + 8, gr.right - pr.width - 8))) + 'px';
+  pop.style.top = Math.round(clamp(ay, gr.top + 8, Math.max(gr.top + 8, gr.bottom - pr.height - 8))) + 'px';
+  tagPopEl = pop;
+  setTimeout(() => input.focus(), 0);
+}
+window.addEventListener('pointerdown', (e) => { if (tagPopEl && !(e.target instanceof Node && tagPopEl.contains(e.target))) closeTagPopover(); }, true);
+
+function selectByTag(tag, { fly = true } = {}) {
+  const clean = Tags.clean(tag);
+  if (!clean) return [];
+  const hits = tiles.filter((t) => t.board && Tags.has(t.tags, clean));
+  if (!hits.length) { setStatus(`No items on the board tagged #${clean}`, 2500); return []; }
+  if (isBoard()) {
+    setSelection(hits);
+    if (fly) {
+      const box = Favorites.bounds(hits.map((t) => t.board));
+      if (box) {
+        const r = gridRect();
+        flyTo(Favorites.camera(box, { w: r.width, h: r.height }, { minZoom: MIN_ZOOM, maxZoom: MAX_ZOOM, fill: 0.85 }));
+      }
+    }
+    for (const t of hits) pulseTile(t);
+  }
+  setStatus(`Selected ${hits.length} item${hits.length === 1 ? '' : 's'} tagged #${clean}`, 3000);
+  return hits;
+}
+
+function findTagFrame(tag) {
+  const clean = Tags.clean(tag);
+  if (!clean) return null;
+  return frameTiles().find((f) => f.frame && f.frame.tag === clean) || null;
+}
+
+function activeTagFrame() {
+  const sel = [...selection].filter((t) => tiles.includes(t) && t.frame && t.frame.tag && t.board);
+  return sel.length === 1 ? sel[0] : null;
+}
+
+// Push any nearby frames (and everything inside them) out of the way when `frameTile` expands
+function pushAwayNearbyFrames(frameTile, { gap = 48 } = {}) {
+  if (!frameTile || !frameTile.board) return;
+  const others = frameTiles().filter((f) => f !== frameTile && !f.locked && f.board);
+  if (!others.length) return;
+  const shifts = Tags.pushAwayFrames(
+    frameTile.board,
+    others.map((f) => ({ id: f.id, x: f.board.x, y: f.board.y, w: f.board.w, h: f.board.h })),
+    gap
+  );
+  if (!shifts.length) return;
+  for (const sh of shifts) {
+    const f = others.find((x) => x.id === sh.id);
+    if (!f || !f.board) continue;
+    const members = frameContents(f);
+    f.board = { x: f.board.x + sh.dx, y: f.board.y + sh.dy, w: f.board.w, h: f.board.h };
+    layoutTile(f);
+    for (const m of members) {
+      if (!m.board) continue;
+      m.board = { x: m.board.x + sh.dx, y: m.board.y + sh.dy, w: m.board.w, h: m.board.h };
+      layoutTile(m);
+    }
+  }
+}
+
+const TAG_FRAME_PAD = 88; // generous negative space around items inside a Blender-style Tag Frame
+const TAG_FRAME_TOP = 96;
+
+function attachToTagFrame(tile, frameTile) {
+  if (!tile || !frameTile || !frameTile.frame || !frameTile.frame.tag) return;
+  tile.frameId = frameTile.id;
+  if (!Tags.has(tile.tags, frameTile.frame.tag)) {
+    tile.tags = Tags.add(tile.tags, [frameTile.frame.tag]);
+    paintTags(tile);
+  }
+}
+
+function removeFromTagFrame(list) {
+  if (!viewMayEdit()) return;
+  const targets = (list || []).filter((t) => t && t.frameId);
+  if (!targets.length) return;
+  const affected = new Set();
+  for (const t of targets) {
+    const f = tileById(t.frameId);
+    t.frameId = null;
+    if (f && f.frame && f.frame.tag) affected.add(f);
+  }
+  for (const f of affected) fitTagFrame(f, { pushOthers: false });
+  setStatus(`Removed ${targets.length} item${targets.length === 1 ? '' : 's'} from frame — you can now move ${targets.length === 1 ? 'it' : 'them'} freely`, 3000);
+}
+
+function removeFromFrameMenuItem(tile) {
+  if (!tile) return null;
+  const list = selection.has(tile) && selection.size > 1
+    ? [...selection].filter((t) => tiles.includes(t) && t.frameId)
+    : (tile.frameId ? [tile] : []);
+  if (!list.length) return null;
+  const f = tileById(list[0].frameId);
+  const tagName = f && f.frame && f.frame.tag ? ` (#${f.frame.tag})` : '';
+  const label = list.length > 1 ? `Remove ${list.length} items from Frame` : `Remove from Frame${tagName}`;
+  return [label, () => removeFromTagFrame(list)];
+}
+
+// Snugly expand/shrink a Blender-style Tag Frame around its members (with generous negative space) and push nearby frames away
+function fitTagFrame(frameTile, { pad = TAG_FRAME_PAD, topPad = TAG_FRAME_TOP, pushOthers = true } = {}) {
+  if (!frameTile || !frameTile.frame || !frameTile.board) return;
+  const members = frameContents(frameTile).filter((t) => !t.frame && !t.calendar);
+  if (members.length) {
+    const bb = boardBounds(members);
+    frameTile.board = {
+      x: Math.round(bb.minX - pad),
+      y: Math.round(bb.minY - topPad),
+      w: Math.max(360, Math.round(bb.w + 2 * pad)),
+      h: Math.max(260, Math.round(bb.h + topPad + pad)),
+    };
+    layoutTile(frameTile);
+    // Keep frame behind its lowest member in DOM/stack order
+    const low = members.slice().sort((a, b) => stackKey(a) - stackKey(b))[0];
+    if (low && tiles.indexOf(frameTile) > tiles.indexOf(low)) {
+      frameTile.z = low.z != null ? low.z : null;
+      tiles.splice(tiles.indexOf(frameTile), 1);
+      tiles.splice(tiles.indexOf(low), 0, frameTile);
+      canvas.insertBefore(frameTile.el, low.el);
+      layoutTile(frameTile);
+    }
+  }
+  if (pushOthers) pushAwayNearbyFrames(frameTile);
+}
+
+// Place a newly added tile directly into a selected Tag Frame, auto-tag it, bind it to the frame, expand frame, and push nearby frames
+function placeTileIntoTagFrame(tile, frameTile) {
+  if (!tile || !frameTile || !frameTile.frame || !frameTile.board) return false;
+  attachToTagFrame(tile, frameTile);
+  const pad = TAG_FRAME_PAD, topPad = TAG_FRAME_TOP;
+  const existing = frameContents(frameTile).filter((t) => t !== tile && !t.frame && !t.calendar && t.board);
+  const aspect = (tile.aspect && tile.aspect > 0.2 && tile.aspect < 4) ? tile.aspect : 9 / 16;
+  let h = existing.length ? existing.reduce((s, t) => s + t.board.h, 0) / existing.length : Math.max(260, frameTile.board.h - topPad - pad);
+  let w = Math.round(h * aspect);
+  h = Math.round(h);
+  if (!existing.length) {
+    tile.board = { x: Math.round(frameTile.board.x + pad), y: Math.round(frameTile.board.y + topPad), w, h };
+  } else {
+    const maxRowW = Math.max(frameTile.board.w - 2 * pad, w * 3);
+    const bb = boardBounds(existing);
+    // Find rightmost item in the bottom row
+    const bottomRowY = Math.max(...existing.map((t) => t.board.y));
+    const rowItems = existing.filter((t) => Math.abs(t.board.y - bottomRowY) < h * 0.55);
+    const rowRight = Math.max(...rowItems.map((t) => t.board.x + t.board.w));
+    if ((rowRight - bb.minX) + LINK_GAP + w <= maxRowW) {
+      tile.board = { x: Math.round(rowRight + LINK_GAP), y: Math.round(bottomRowY), w, h };
+    } else {
+      tile.board = { x: Math.round(bb.minX), y: Math.round(bb.maxY + LINK_GAP), w, h };
+    }
+  }
+  layoutTile(tile);
+  fitTagFrame(frameTile, { pad, topPad, pushOthers: true });
+  return true;
+}
+
+// Pack a list of tiles cleanly inside an anchor (x, y)
+function packListAt(list, originX, originY) {
+  if (!list.length) return;
+  if (list.length === 1) {
+    list[0].board = { x: Math.round(originX), y: Math.round(originY), w: list[0].board.w, h: list[0].board.h };
+    layoutTile(list[0]);
+    return;
+  }
+  const cols = Math.ceil(Math.sqrt(list.length));
+  const avgW = list.reduce((s, t) => s + t.board.w, 0) / list.length;
+  const avgH = list.reduce((s, t) => s + t.board.h, 0) / list.length;
+  const flow = Arrange.flowAtHeight(list.map((t) => ({ aspect: t.aspect || (t.board.w / Math.max(1, t.board.h)) })), avgH, Math.max(avgW * cols, 400), LINK_GAP);
+  const packed = Arrange.packBoard(flow, LINK_GAP, settings.tidySlack);
+  list.forEach((t, i) => {
+    const q = packed.rects[i];
+    t.board = { x: Math.round(originX + q.x), y: Math.round(originY + q.y), w: Math.round(q.w), h: Math.round(q.h) };
+    layoutTile(t);
+  });
+}
+
+function gatherAndTidyTag(tag, { withFrame = false } = {}) {
+  if (!isBoard() || !viewMayEdit()) return;
+  const clean = Tags.clean(tag);
+  if (!clean) return;
+  const list = tiles.filter((t) => t.board && !t.locked && !t.freeAspect && Tags.has(t.tags, clean));
+  if (!list.length) { setStatus(`No unlocked items tagged #${clean} to organize`, 2500); return; }
+
+  const existingFrame = findTagFrame(clean);
+  const pad = TAG_FRAME_PAD, topPad = TAG_FRAME_TOP;
+
+  // If a Tag Frame already exists, ALWAYS reuse it (Move to Frame / Tidy inside Frame) instead of creating a duplicate!
+  if (existingFrame) {
+    const entry = recordResize(tiles.filter((t) => t.board && !t.locked));
+    for (const t of list) t.frameId = existingFrame.id;
+    packListAt(list, existingFrame.board.x + pad, existingFrame.board.y + topPad);
+    fitTagFrame(existingFrame, { pad, topPad, pushOthers: true });
+    finishRects(entry);
+    selectOnly(existingFrame);
+    flyToFrame(existingFrame);
+    for (const t of list) pulseTile(t);
+    scheduleTagsRender();
+    setStatus(`Moved & tidied ${list.length} #${clean} item${list.length === 1 ? '' : 's'} into #${clean} frame (Ctrl+Z undoes)`, 3500);
+    return;
+  }
+
+  // No existing Tag Frame yet: find a clean open spot away from other items/frames
+  const set = new Set(list);
+  const others = tiles.filter((t) => t.board && !set.has(t)).map((t) => t.board);
+  const origin = others.length ? Tags.findOpenOrigin(others, 96) : { x: 0, y: 0 };
+  const entry = recordResize(tiles.filter((t) => t.board && !t.locked));
+  packListAt(list, origin.x + (withFrame ? pad : 0), origin.y + (withFrame ? topPad : 0));
+  finishRects(entry);
+
+  if (withFrame) {
+    const bb = boardBounds(list);
+    const box = { x: Math.round(bb.minX - pad), y: Math.round(bb.minY - topPad), w: Math.max(360, Math.round(bb.w + 2 * pad)), h: Math.max(260, Math.round(bb.h + topPad + pad)) };
+    const f = addTextTile({ text: '', style: frameLook(), board: box });
+    if (f) {
+      setFrame(f, { title: `#${clean}`, tag: clean, color: Tags.colorFor(clean) });
+      for (const t of list) t.frameId = f.id;
+      fitTagFrame(f, { pad, topPad, pushOthers: true });
+      recordAdd([f], `add #${clean} tag frame`);
+      selectOnly(f);
+      flyToFrame(f);
+    }
+    scheduleTagsRender();
+    setStatus(`Created #${clean} frame with ${list.length} item${list.length === 1 ? '' : 's'} — drag its header to move everything inside`, 4000);
+    return;
+  }
+
+  setSelection(list);
+  const box = Favorites.bounds(list.map((t) => t.board));
+  if (box) {
+    const r = gridRect();
+    flyTo(Favorites.camera(box, { w: r.width, h: r.height }, { minZoom: MIN_ZOOM, maxZoom: MAX_ZOOM, fill: 0.8 }));
+  }
+  for (const t of list) pulseTile(t);
+  setStatus(`Organized ${list.length} #${clean} item${list.length === 1 ? '' : 's'} (Ctrl+Z undoes)`, 3500);
+}
+
+function tidyBoardByTags() {
+  if (!isBoard() || !viewMayEdit()) return;
+  const tagged = tiles.filter((t) => t.board && !t.locked && !t.freeAspect && t.tags && t.tags.length > 0);
+  if (!tagged.length) { setStatus('No tagged items on this board yet — select items and click Tag first', 3500); return; }
+  // Assign each tagged tile to its highest-count tag (so each tile goes cleanly into one area)
+  const summary = Tags.summary(tagged);
+  const rank = new Map(summary.map((s, i) => [s.tag, i]));
+  const buckets = new Map();
+  for (const t of tagged) {
+    const primary = t.tags.slice().sort((a, b) => (rank.get(a) ?? 9999) - (rank.get(b) ?? 9999))[0];
+    if (!buckets.has(primary)) buckets.set(primary, []);
+    buckets.get(primary).push(t);
+  }
+  const set = new Set(tagged);
+  const untaggedRects = tiles.filter((t) => t.board && !set.has(t)).map((t) => t.board);
+  const start = untaggedRects.length ? Tags.findOpenOrigin(untaggedRects, 120) : { x: 0, y: 0 };
+  const entry = recordResize(tagged);
+  let cursorX = start.x;
+  const baseY = start.y;
+  const CLUSTER_GAP = 120;
+  for (const [, list] of buckets) {
+    let clusterW = 0;
+    if (list.length === 1) {
+      list[0].board = { x: cursorX, y: baseY, w: list[0].board.w, h: list[0].board.h };
+      layoutTile(list[0]);
+      clusterW = list[0].board.w;
+    } else {
+      const cols = Math.ceil(Math.sqrt(list.length));
+      const avgW = list.reduce((s, t) => s + t.board.w, 0) / list.length;
+      const avgH = list.reduce((s, t) => s + t.board.h, 0) / list.length;
+      const flow = Arrange.flowAtHeight(list.map((t) => ({ aspect: t.aspect || (t.board.w / Math.max(1, t.board.h)) })), avgH, Math.max(avgW * cols, 400), LINK_GAP);
+      const packed = Arrange.packBoard(flow, LINK_GAP, settings.tidySlack);
+      list.forEach((t, i) => {
+        const q = packed.rects[i];
+        t.board = { x: cursorX + q.x, y: baseY + q.y, w: q.w, h: q.h };
+        layoutTile(t);
+        clusterW = Math.max(clusterW, q.x + q.w);
+      });
+    }
+    cursorX += Math.round(clusterW + CLUSTER_GAP);
+  }
+  finishRects(entry);
+  setSelection(tagged);
+  const box = Favorites.bounds(tagged.map((t) => t.board));
+  if (box) {
+    const r = gridRect();
+    flyTo(Favorites.camera(box, { w: r.width, h: r.height }, { minZoom: MIN_ZOOM, maxZoom: MAX_ZOOM, fill: 0.85 }));
+  }
+  setStatus(`Organized ${tagged.length} items into ${buckets.size} tag area${buckets.size === 1 ? '' : 's'} (Ctrl+Z undoes)`, 4000);
+}
+
+const tagsSearchEl = document.getElementById('tags-search');
+if (tagsSearchEl) tagsSearchEl.addEventListener('input', () => renderTagsSidebar());
+const tagsTidyAllBtn = document.getElementById('tags-tidy-all');
+if (tagsTidyAllBtn) tagsTidyAllBtn.addEventListener('click', () => tidyBoardByTags());
+
+function renderTagsSidebar() {
+  if (IS_VIEW) return;
+  const listEl = document.getElementById('tags-list');
+  const emptyEl = document.getElementById('tags-empty');
+  const helpEl = document.getElementById('tags-help');
+  const countEl = sbEl.querySelector('.sb-tabs .tags-count');
+  const summary = Tags.summary(taggableTiles());
+  if (countEl) countEl.textContent = summary.length ? String(summary.length) : '';
+  if (btnTags) {
+    btnTags.dataset.count = summary.length ? String(summary.length) : '';
+    btnTags.classList.toggle('has-tags', summary.length > 0);
+  }
+  if (tagsTidyAllBtn) tagsTidyAllBtn.disabled = summary.length === 0;
+  if (!listEl) return;
+  const q = tagsSearchEl ? Tags.clean(tagsSearchEl.value) : '';
+  const shown = q ? summary.filter((s) => s.tag.includes(q)) : summary;
+  listEl.textContent = '';
+  if (emptyEl) {
+    emptyEl.hidden = shown.length > 0;
+    if (!shown.length && summary.length > 0 && q) emptyEl.textContent = `No tags match "${q}".`;
+  }
+  if (helpEl) helpEl.hidden = summary.length === 0;
+  for (const item of shown) {
+    const row = document.createElement('div');
+    row.className = 'tag-row';
+    row.style.setProperty('--tag-c', item.color);
+    row.title = `Click to select all ${item.count} item${item.count === 1 ? '' : 's'} tagged #${item.tag}`;
+    const dot = document.createElement('span'); dot.className = 'tag-dot';
+    const name = document.createElement('span'); name.className = 'tag-row-name'; name.textContent = `#${item.tag}`;
+    const cnt = document.createElement('span'); cnt.className = 'tag-row-cnt'; cnt.textContent = String(item.count);
+    const existingFrame = findTagFrame(item.tag);
+    const tidyBtn = document.createElement('button');
+    tidyBtn.type = 'button'; tidyBtn.className = 'tag-row-btn'; tidyBtn.textContent = 'Tidy';
+    tidyBtn.title = existingFrame ? `Tidy all #${item.tag} items inside its frame` : `Gather & pack all #${item.tag} items into their own clean area`;
+    tidyBtn.addEventListener('click', (e) => { e.stopPropagation(); gatherAndTidyTag(item.tag, { withFrame: false }); });
+    const frameBtn = document.createElement('button');
+    frameBtn.type = 'button';
+    frameBtn.className = 'tag-row-btn' + (existingFrame ? ' in-frame' : '');
+    frameBtn.textContent = existingFrame ? 'Move to Frame' : 'Frame';
+    frameBtn.title = existingFrame
+      ? `Move & pack all #${item.tag} items into the existing #${item.tag} frame (auto-expands & pushes nearby frames)`
+      : `Create a Blender-style #${item.tag} frame around all #${item.tag} items`;
+    frameBtn.addEventListener('click', (e) => { e.stopPropagation(); gatherAndTidyTag(item.tag, { withFrame: true }); });
+    row.append(dot, name, cnt, tidyBtn, frameBtn);
+    row.addEventListener('click', () => selectByTag(item.tag, { fly: true }));
+    listEl.appendChild(row);
+  }
+}
 if (!IS_VIEW) sbEl.querySelector('.fav-newfolder').addEventListener('click', (e) => { e.stopPropagation(); newFavFolder(); });
 // "Playing favorites keep playing out of view": one setting, shown in the Optimize menu and on the
 // Favorites tab, with its quiet level (a share of full volume) on the tab
@@ -13127,6 +13804,7 @@ async function pasteClipboard() {
     if (items.length && changeTodo(todoBlocks[0], `paste ${items.length} tasks`, (m) => { m.items.push(...items); TodoList.settle(m.items); return true; })) { setStatus(`Added ${TodoList.count(items)} tasks`, 3000); return; }
   }
   if (sys && !ozyOwn && (sys.hasImage || sys.src || sys.url)) { if (await pastePicture()) return; }
+  if (pastedUrls.length === 1 && typeof GoogleDocs !== 'undefined' && GoogleDocs.isGoogleDocUrl(pastedUrls[0]) && isBoard() && !IS_VIEW) { addGoogleDocTile(pastedUrls[0]); return; }
   if (pastedUrls.length && isBoard() && !IS_VIEW) { addLinksBlock(placePoint(), pastedUrls); return; }
   if (!clipboard || !clipboard.records.length) { setStatus(lastPasteNote || 'Nothing to paste: copy a picture (or tiles here) first', 5000); return; }
   let target = null;
@@ -13506,7 +14184,7 @@ function applySnapshot(msg) {
     favFolders = Favorites.folders(msg.favFolders);
     for (const rec of msg.videos || []) {
       const t = rec && tileById(rec.id);
-      if (t) { t.favorite = Favorites.fromRecord(rec); t.favFolder = t.favorite ? Favorites.folderOf(rec, favFolders) : null; t.favTier = t.favorite ? Favorites.tierOf(rec) : 1; paintFavorite(t); } // ring, tier, and its folder's colour
+      if (t) { t.favorite = Favorites.fromRecord(rec); t.favFolder = t.favorite ? Favorites.folderOf(rec, favFolders) : null; t.favTier = t.favorite ? Favorites.tierOf(rec) : 1; paintFavorite(t); t.tags = Tags.fromRecord(rec); paintTags(t); } // ring, tier, tags, and its folder's colour
     }
     // each tile's volume and mute as main has them (not one this view changed a moment ago and
     // main has not heard about yet)
@@ -13786,16 +14464,329 @@ function applyReelsData(data) {
 function addReelToBoard(reel) {
   if (!reel || !reel.filePath || !viewMayEdit()) return;
   const wasEmpty = tiles.length === 0;
+  const targetFrame = isBoard() ? activeTagFrame() : null;
   const t = addVideo(reel.filePath);
   if (!t) return;
-  if (isBoard()) placeTileInViewportCenter(t, 9 / 16);
+  if (targetFrame) {
+    placeTileIntoTagFrame(t, targetFrame);
+  } else if (isBoard()) {
+    placeTileInViewportCenter(t, 9 / 16);
+  }
   layoutTiles();
   if (wasEmpty && tiles.length) scheduleFit();
-  if (isBoard()) setSelection([t]);
+  if (isBoard() && !targetFrame) setSelection([t]);
   markOnBoard();
   renderTimeline();
   setTimeout(applyLiveBudget, 0);
-  setStatus(`Added Reel${reel.creator ? ' (' + reel.creator + ')' : ''} to center of screen`, 2500);
+  setStatus(targetFrame
+    ? `Added Reel${reel.creator ? ' (' + reel.creator + ')' : ''} straight into #${targetFrame.frame.tag} frame`
+    : `Added Reel${reel.creator ? ' (' + reel.creator + ')' : ''} to center of screen`, 2500);
+}
+
+// ---------- live Google Docs tiles (auto-sync via persist:gdocs webview) ----------
+function setGdocEditing(tile, on) {
+  if (!tile || tile.type !== 'gdoc') return;
+  for (const other of tiles) {
+    if (other !== tile && other.type === 'gdoc' && other.gdocEditing) {
+      other.gdocEditing = false;
+      other.el.classList.remove('gdoc-editing');
+      if (other.gdocEditBtn) { other.gdocEditBtn.classList.remove('active'); other.gdocEditBtn.textContent = 'Edit'; }
+    }
+  }
+  tile.gdocEditing = !!on;
+  tile.el.classList.toggle('gdoc-editing', tile.gdocEditing);
+  if (tile.gdocEditBtn) {
+    tile.gdocEditBtn.classList.toggle('active', tile.gdocEditing);
+    tile.gdocEditBtn.textContent = tile.gdocEditing ? 'Editing' : 'Edit';
+  }
+  if (tile.gdocEditing && tile.webview) {
+    try { tile.webview.focus(); } catch {}
+  }
+}
+
+window.addEventListener('pointerdown', (e) => {
+  // Clicking outside a Google Doc tile exits Edit mode so panning/zooming stays smooth
+  for (const t of tiles) {
+    if (t.type === 'gdoc' && t.gdocEditing && !(e.target instanceof Node && t.el.contains(e.target))) {
+      setGdocEditing(t, false);
+    }
+  }
+}, true);
+
+function setGdocTheme(tile, theme) {
+  if (!tile || tile.type !== 'gdoc') return;
+  tile.gdocTheme = theme === 'dark' ? 'dark' : 'light';
+  tile.el.classList.toggle('gdoc-dark', tile.gdocTheme === 'dark');
+  if (tile.gdocThemeBtn) {
+    tile.gdocThemeBtn.textContent = tile.gdocTheme === 'dark' ? '☀ Light' : '☾ Dark';
+    tile.gdocThemeBtn.title = tile.gdocTheme === 'dark' ? 'Switch Google Doc to white paper (Light mode)' : 'Switch Google Doc to black paper (Dark mode)';
+  }
+}
+
+function centerGdocScroll(tile) {
+  if (!tile || !tile.webview || !tile.gdocReady) return;
+  try {
+    tile.webview.executeJavaScript(`(() => {
+      const ed = document.querySelector('.kix-appview-editor');
+      if (ed && ed.scrollWidth > ed.clientWidth) {
+        ed.scrollLeft = Math.round((ed.scrollWidth - ed.clientWidth) / 2);
+      }
+    })();`, false).catch(() => {});
+  } catch {}
+}
+
+function setGdocZoom(tile, z) {
+  if (!tile || tile.type !== 'gdoc') return;
+  const clamped = Math.round(clamp(Number(z) || 1, 0.5, 3.0) * 100) / 100;
+  tile.gdocZoom = clamped;
+  if (tile.gdocZoomLabel) tile.gdocZoomLabel.textContent = `${Math.round(clamped * 100)}%`;
+  if (tile.webview && tile.gdocReady) {
+    try { tile.webview.setZoomFactor(clamped); } catch {}
+    setTimeout(() => centerGdocScroll(tile), 80);
+  }
+}
+
+function addGoogleDocTile(rawUrl, { title = '', gdocTheme = 'light', gdocZoom = 1, savedBoard = null, state = null, quiet = false } = {}) {
+  const parsed = typeof GoogleDocs !== 'undefined' ? GoogleDocs.parseUrl(rawUrl) : null;
+  if (!parsed) {
+    if (!quiet) setStatus('Paste a valid Google Docs, Sheets, or Slides link', 3500);
+    return null;
+  }
+  const el = document.createElement('div');
+  el.className = 'tile gdoc';
+  el.dataset.gdocKind = parsed.kind;
+
+  const head = document.createElement('div');
+  head.className = 'gdoc-head';
+
+  const icon = document.createElement('span');
+  icon.className = 'gdoc-icon';
+  icon.textContent = parsed.kind === 'sheet' ? 'S' : parsed.kind === 'slide' ? 'P' : 'D';
+
+  const liveDot = document.createElement('span');
+  liveDot.className = 'gdoc-live-dot';
+  liveDot.title = 'Live auto-sync with Google Docs online';
+
+  const titleEl = document.createElement('span');
+  titleEl.className = 'gdoc-title';
+  titleEl.textContent = title || parsed.label;
+
+  const editBtn = document.createElement('button');
+  editBtn.type = 'button'; editBtn.className = 'gdoc-btn'; editBtn.textContent = 'Edit';
+  editBtn.title = 'Toggle live editing inside this tile (click outside to return to Move/Pan mode)';
+
+  const themeBtn = document.createElement('button');
+  themeBtn.type = 'button'; themeBtn.className = 'gdoc-btn';
+
+  const zOutBtn = document.createElement('button');
+  zOutBtn.type = 'button'; zOutBtn.className = 'gdoc-btn'; zOutBtn.textContent = 'A−';
+  zOutBtn.title = 'Zoom document text out';
+
+  const zLabel = document.createElement('span');
+  zLabel.className = 'gdoc-zoom-lbl';
+  zLabel.title = 'Click to reset document zoom to 100%';
+
+  const zInBtn = document.createElement('button');
+  zInBtn.type = 'button'; zInBtn.className = 'gdoc-btn'; zInBtn.textContent = 'A+';
+  zInBtn.title = 'Zoom document text in for sharper reading';
+
+  const reloadBtn = document.createElement('button');
+  reloadBtn.type = 'button'; reloadBtn.className = 'gdoc-btn'; reloadBtn.textContent = '↻';
+  reloadBtn.title = 'Reload Google Doc';
+
+  const openBtn = document.createElement('button');
+  openBtn.type = 'button'; openBtn.className = 'gdoc-btn'; openBtn.textContent = '↗';
+  openBtn.title = 'Open in default browser';
+
+  const removeBtn = document.createElement('button');
+  removeBtn.type = 'button'; removeBtn.className = 'gdoc-btn danger'; removeBtn.textContent = '✕';
+  removeBtn.title = 'Remove from board (does not delete your Google Doc)';
+
+  head.append(icon, liveDot, titleEl, editBtn, themeBtn, zOutBtn, zLabel, zInBtn, reloadBtn, openBtn, removeBtn);
+
+  const body = document.createElement('div');
+  body.className = 'gdoc-body';
+
+  const wv = document.createElement('webview');
+  wv.className = 'gdoc-view';
+  wv.setAttribute('partition', 'persist:gdocs');
+  wv.setAttribute('allowpopups', '');
+  wv.setAttribute('src', parsed.url);
+
+  const shield = document.createElement('div');
+  shield.className = 'gdoc-shield';
+  const hint = document.createElement('span');
+  hint.className = 'gdoc-shield-hint';
+  hint.textContent = 'Double-click to edit live · Drag anywhere to move';
+  shield.appendChild(hint);
+
+  body.append(wv, shield);
+  el.append(head, body);
+
+  for (const corner of ['tl', 'tr', 'bl', 'br']) {
+    const h = document.createElement('div');
+    h.className = 'handle ' + corner;
+    h.dataset.corner = corner;
+    el.appendChild(h);
+  }
+
+  const tile = {
+    id: newTileId(Session.tileId(state)),
+    type: 'gdoc',
+    url: parsed.url,
+    gdocKind: parsed.kind,
+    gdocTheme: gdocTheme === 'dark' ? 'dark' : 'light',
+    gdocZoom: Number.isFinite(Number(gdocZoom)) ? clamp(Number(gdocZoom), 0.5, 3.0) : 1,
+    gdocReady: false,
+    title: title || parsed.label,
+    path: parsed.url,
+    el,
+    webview: wv,
+    gdocEditBtn: editBtn,
+    gdocThemeBtn: themeBtn,
+    gdocZoomLabel: zLabel,
+    gdocEditing: false,
+    guard: ClickGuard.create(),
+    aspect: 850 / 1050,
+    freeAspect: true,
+    board: null,
+    z: null,
+    locked: false,
+    favorite: false,
+    favFolder: null,
+    favTier: 1,
+    tags: [],
+    bookmarks: [],
+    group: null,
+    sync: null,
+    volume: 0,
+    ownMuted: false,
+    pb: null,
+  };
+  setGdocTheme(tile, tile.gdocTheme);
+  setGdocZoom(tile, tile.gdocZoom);
+
+  if (savedBoard && [savedBoard.x, savedBoard.y, savedBoard.w, savedBoard.h].every(Number.isFinite)) {
+    tile.board = { x: savedBoard.x, y: savedBoard.y, w: Math.max(240, savedBoard.w), h: Math.max(200, savedBoard.h) };
+  } else if (isBoard()) {
+    const gr = grid.getBoundingClientRect();
+    const z = Math.max(board.zoom || 1, 0.001);
+    const center = toCanvas(gr.left + gr.width / 2, gr.top + gr.height / 2);
+    const h = Math.max(520 / z, Math.min(1100, (gr.height * 0.78) / z));
+    const w = Math.max(420 / z, Math.min(920, h * (850 / 1050)));
+    tile.board = { x: center.x - w / 2, y: center.y - h / 2, w, h };
+  }
+
+  const updateUrlFromNav = (u) => {
+    const p = GoogleDocs.parseUrl(u);
+    if (p && p.id) tile.url = p.url;
+  };
+  wv.addEventListener('dom-ready', () => {
+    tile.gdocReady = true;
+    try { wv.setZoomFactor(tile.gdocZoom || 1); } catch {}
+    if ((tile.gdocZoom || 1) > 1.01) setTimeout(() => centerGdocScroll(tile), 250);
+  });
+  wv.addEventListener('did-navigate', (e) => updateUrlFromNav(e.url));
+  wv.addEventListener('did-navigate-in-page', (e) => updateUrlFromNav(e.url));
+  wv.addEventListener('page-title-updated', (e) => {
+    const clean = GoogleDocs.cleanTitle(e.title, tile.title || parsed.label);
+    tile.title = clean;
+    titleEl.textContent = clean;
+  });
+
+  editBtn.addEventListener('click', (e) => { e.stopPropagation(); setGdocEditing(tile, !tile.gdocEditing); });
+  themeBtn.addEventListener('click', (e) => { e.stopPropagation(); setGdocTheme(tile, tile.gdocTheme === 'dark' ? 'light' : 'dark'); });
+  zOutBtn.addEventListener('click', (e) => { e.stopPropagation(); setGdocZoom(tile, (tile.gdocZoom || 1) - 0.15); });
+  zInBtn.addEventListener('click', (e) => { e.stopPropagation(); setGdocZoom(tile, (tile.gdocZoom || 1) + 0.15); });
+  zLabel.addEventListener('click', (e) => { e.stopPropagation(); setGdocZoom(tile, 1); });
+  reloadBtn.addEventListener('click', (e) => { e.stopPropagation(); try { wv.reload(); } catch {} });
+  openBtn.addEventListener('click', (e) => { e.stopPropagation(); if (window.api.gdocsOpenExternal) window.api.gdocsOpenExternal(tile.url); });
+  removeBtn.addEventListener('click', (e) => { e.stopPropagation(); removeTile(tile); });
+  shield.addEventListener('dblclick', (e) => {
+    e.stopPropagation();
+    if (!tile.locked) { selectOnly(tile); setGdocEditing(tile, true); }
+  });
+  for (const b of [editBtn, themeBtn, zOutBtn, zLabel, zInBtn, reloadBtn, openBtn, removeBtn]) b.addEventListener('pointerdown', (e) => e.stopPropagation());
+
+  el.addEventListener('wheel', (e) => { if (tile.gdocEditing) e.stopPropagation(); });
+  // While editing, stop pointer/mouse events on the doc body from leaking to board drag or lasso
+  for (const ev of ['pointerdown', 'mousedown']) {
+    body.addEventListener(ev, (e) => {
+      if (tile.gdocEditing) e.stopPropagation();
+    });
+  }
+
+  for (const h of el.querySelectorAll('.handle')) {
+    h.addEventListener('pointerdown', (e) => startResize(tile, h.dataset.corner, e));
+  }
+  el.addEventListener('contextmenu', (e) => {
+    if (!isBoard() || IS_VIEW) return;
+    e.preventDefault(); e.stopPropagation();
+    showRowMenu(e, [
+      [tile.gdocEditing ? 'Exit Edit mode' : 'Edit live', () => setGdocEditing(tile, !tile.gdocEditing)],
+      [tile.gdocTheme === 'dark' ? 'Light mode (white paper)' : 'Dark mode (black paper)', () => setGdocTheme(tile, tile.gdocTheme === 'dark' ? 'light' : 'dark')],
+      tagMenuItem(tile),
+      ...(removeFromFrameMenuItem(tile) ? [removeFromFrameMenuItem(tile)] : []),
+      ['Reload Google Doc', () => { try { wv.reload(); } catch {} }],
+      ['Open in browser', () => { if (window.api.gdocsOpenExternal) window.api.gdocsOpenExternal(tile.url); }],
+      ...stackMenuItems(tile),
+      lockMenuItem(tile),
+      ['Remove', () => removeTile(tile)],
+    ]);
+  });
+
+  attachTileDrag(tile);
+  canvas.appendChild(el);
+  tiles.push(tile);
+  attachTags(tile);
+  layoutTile(tile);
+  updateChrome();
+  if (!quiet && isBoard()) {
+    selectOnly(tile);
+    setStatus(`Added live ${parsed.label} — drag anywhere to move, double-click or click Edit to type`, 4000);
+  }
+  return tile;
+}
+
+// Reload all open Google Docs tiles after user completes Google Sign-In
+if (window.api.onGdocsAuthUpdated) {
+  window.api.onGdocsAuthUpdated(() => {
+    for (const t of tiles) {
+      if (t.type === 'gdoc' && t.webview) { try { t.webview.reload(); } catch {} }
+    }
+    setStatus('Google sign-in updated — reloaded Google Docs tiles', 3000);
+  });
+}
+
+// Add Google Doc modal wiring
+const gdocModal = document.getElementById('gdoc-modal');
+const gdocForm = document.getElementById('gdoc-form');
+const gdocUrlInput = document.getElementById('gdoc-url-input');
+const addGdocBtn = document.getElementById('add-gdoc');
+if (addGdocBtn && gdocModal) {
+  const closeGdocModal = () => { gdocModal.hidden = true; };
+  addGdocBtn.addEventListener('click', () => {
+    menuList.hidden = true;
+    if (!isBoard()) setMode('board');
+    gdocModal.hidden = false;
+    if (gdocUrlInput) { gdocUrlInput.value = ''; setTimeout(() => gdocUrlInput.focus(), 0); }
+  });
+  gdocModal.addEventListener('click', (e) => { if (e.target === gdocModal) closeGdocModal(); });
+  const cancelBtn = document.getElementById('gdoc-cancel');
+  if (cancelBtn) cancelBtn.addEventListener('click', closeGdocModal);
+  const blankBtn = document.getElementById('gdoc-new-blank');
+  if (blankBtn) blankBtn.addEventListener('click', () => { closeGdocModal(); addGoogleDocTile(GoogleDocs.CREATE_DOC_URL); });
+  const openBrowserBtn = document.getElementById('gdoc-open-browser');
+  if (openBrowserBtn) openBrowserBtn.addEventListener('click', () => { if (window.api.gdocsOpenExternal) window.api.gdocsOpenExternal('https://docs.google.com/document/u/0/'); });
+  if (gdocForm) {
+    gdocForm.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const url = gdocUrlInput ? gdocUrlInput.value.trim() : '';
+      if (!url) return;
+      const t = addGoogleDocTile(url);
+      if (t) closeGdocModal();
+    });
+  }
 }
 
 function renderReelsCatalogue() {

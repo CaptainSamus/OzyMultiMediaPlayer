@@ -42,6 +42,9 @@ contextBridge.exposeInMainWorld('api', {
   downloadUpdate: () => ipcRenderer.invoke('update-download'),
   installUpdate: () => ipcRenderer.send('update-install'),
   openExternal: (url) => ipcRenderer.invoke('open-external', url),
+  gdocsSignIn: () => ipcRenderer.invoke('gdocs-sign-in'),
+  gdocsOpenExternal: (url) => ipcRenderer.invoke('gdocs-open-external', url),
+  onGdocsAuthUpdated: (cb) => ipcRenderer.on('gdocs-auth-updated', () => cb()),
   openLink: (url) => ipcRenderer.invoke('open-link', url), // a bookmark block's link (http / https)
   linkInfo: (url) => ipcRenderer.invoke('link-info', url), // its page title, site name and icon
   onUpdateEvent: (cb) => ipcRenderer.on('update-event', (_e, msg) => cb(msg)),

@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta http-equiv="Content-Security-Policy"
-        content="default-src 'self'; media-src localvideo: http://127.0.0.1:* https://*.googlevideo.com https://*.twitchcdn.net https://*.twitch.tv https://d1ndex63qxojbr.cloudfront.net; img-src 'self' data: localvideo: http://127.0.0.1:* https://i.ytimg.com; style-src 'self'; script-src 'self'; connect-src http://127.0.0.1:*; object-src 'none'; frame-src https://www.youtube.com https://www.youtube-nocookie.com https://player.twitch.tv https://clips.twitch.tv">
+        content="default-src 'self'; media-src localvideo: http://127.0.0.1:* https://*.googlevideo.com https://*.twitchcdn.net https://*.twitch.tv https://d1ndex63qxojbr.cloudfront.net; img-src 'self' data: localvideo: http://127.0.0.1:* https://i.ytimg.com; style-src 'self'; script-src 'self'; connect-src http://127.0.0.1:*; object-src 'none'; frame-src https://www.youtube.com https://www.youtube-nocookie.com https://player.twitch.tv https://clips.twitch.tv https://docs.google.com">
   <title>Ozy Multi Media Player</title>
   <link rel="stylesheet" href="style.css">
 </head>
@@ -18,7 +18,7 @@
         <button id="sb-add-playlist" class="tab-web" title="Add a YouTube playlist" disabled>+ Playlist</button>
         <button id="sb-close" class="sb-close" data-icon="close" title="Close Sources (`)" aria-label="Close Sources"></button>
       </div>
-      <div class="sb-tabs"><button data-tab="local" class="active">Local</button><button data-tab="web">YouTube / Twitch</button><button data-tab="fav" title="Starred videos on this board">★ Favorites<span class="fav-count"></span></button><button data-tab="reels" title="Instagram Reels sent from your iPhone">Reels<span class="reels-count"></span></button></div>
+      <div class="sb-tabs"><button data-tab="local" class="active">Local</button><button data-tab="web">Web</button><button data-tab="fav" title="Starred videos on this board">★ Favs<span class="fav-count"></span></button><button data-tab="tags" title="Filter, select, and tidy images & videos by tag"># Tags<span class="tags-count"></span></button><button data-tab="reels" title="Instagram Reels sent from your iPhone">Reels<span class="reels-count"></span></button></div>
       <div class="sb-section tab-local" data-section="folders"><div class="sb-title">Folders</div><div class="sb-list"></div></div>
       <div class="sb-section tab-web" data-section="playlists">
         <form id="web-add-form" class="reels-add-row web-add-row">
@@ -31,6 +31,13 @@
       </div>
       <div class="sb-section tab-fav" data-section="favorites"><div class="sb-title fav-title">Favorites on this board<button class="fav-newfolder" title="New folder. Videos selected on the board go into it (and are starred).">+ Folder</button></div><div class="fav-filter" role="tablist" aria-label="Filter favorites by tier"><button type="button" class="fav-filter-btn active" data-min-tier="1" title="Show all favorites">All <span class="fav-filter-cnt"></span></button><button type="button" class="fav-filter-btn" data-min-tier="2" title="Show only Special (★★) and Top Pick (👑) favorites">★★ Special+ <span class="fav-filter-cnt"></span></button><button type="button" class="fav-filter-btn" data-min-tier="3" title="Show only Top Pick (👑) favorites">👑 Top <span class="fav-filter-cnt"></span></button></div><div class="sb-list fav-list"></div><div class="sb-note fav-note">No favorites yet. Hover a video and click ☆ on its title bar to star it; it gets a gold ring and shows up here. Click a name here to fly to it.</div><div class="sb-note fav-filter-empty" hidden>No special favorites yet. Click a ★ in the list (or right-click a favorite / Shift+click its star) to promote it to ★★ Special or 👑 Top Pick.</div><div class="sb-note fav-help">Click a ★ to cycle tiers (★ → ★★ → 👑). Drag onto a folder or right-click to file it.</div>
         <label class="menu-check fav-keep" title="A favorite that is playing keeps playing when you look elsewhere on the board, turned down this low, and is back at its own volume when it is in view again"><input type="checkbox" class="opt-favkeep"> Playing favorites keep playing out of view, at <input type="number" class="opt-favquiet" min="0" max="25" step="1" style="width:3.5em">% volume</label></div>
+      <div class="sb-section tab-tags" data-section="tags">
+        <div class="sb-title tags-title">Tags on this board<button id="tags-tidy-all" class="tags-tidy-all" type="button" title="Gather & pack every tag into its own clean area on the board (Ctrl+Z undoes)">Tidy all by tag</button></div>
+        <div class="tags-search-wrap"><input id="tags-search" class="tags-search" type="search" placeholder="Search tags…" spellcheck="false"></div>
+        <div class="sb-list tags-list" id="tags-list"></div>
+        <div class="sb-note tags-empty" id="tags-empty">No tags yet. Select any image or video (or lasso a group) and click the <b>Tag</b> button on its toolbar to add tags like <code>#architecture</code>, <code>#music</code>, or <code>#blender</code>.</div>
+        <div class="sb-note tags-help" id="tags-help" hidden>Click a tag to select all matching items on the board. Use <b>Tidy</b> or <b>Frame</b> to gather them into their own organized area.</div>
+      </div>
       <div class="sb-section tab-reels" data-section="reels">
         <div class="reels-head">
           <span class="reels-status"><i class="reels-dot" id="reels-dot"></i><span id="reels-status-txt">Phone inbox</span></span>
@@ -136,6 +143,7 @@
           <div class="menu-list" hidden>
             <button id="add-local">Local files… <kbd>Ctrl+A</kbd></button>
             <button id="add-url">YouTube / Twitch URL…</button>
+            <button id="add-gdoc">Google Doc… <small>live auto-sync</small></button>
           </div>
         </div>
         <button id="add-text" class="ib" data-icon="text" title="Text (or double-click the board)"></button>
@@ -149,6 +157,7 @@
         <span class="hud-hsep"></span>
         <button id="btn-sidebar" class="ib" data-icon="folders" title="Sources: folders and playlists to drag from (`)"></button>
         <button id="btn-favs" class="ib" data-icon="star" title="Favorites: every starred video on this board. Click a name to fly to it. Star a video with ☆ on its title bar."></button>
+        <button id="btn-tags" class="ib" data-icon="tag" title="Tags: filter, select, and tidy images & videos by tag"></button>
         <button id="btn-media-search" class="ib ib-media" data-icon="photosearch" title="Search pictures and videos (Ctrl+Shift+F): by name, as thumbnails"></button>
       </div>
 
@@ -188,6 +197,7 @@
             <button id="tidy-rows" title="Keep every size and sort into rows across the view with even gaps (Ctrl+Z undoes)">Rows <small>keep sizes, sort into rows</small></button>
             <button id="tidy-grid" title="Keep sizes and pack edge to edge into a rough square (Ctrl+Z undoes). Linked spaces them out again on the next drag.">Grid <small>keep sizes, no gaps</small></button>
             <button id="tidy-fit" title="Every tile the same height, as big as fits in the current view (Ctrl+Z undoes)">Fit to view <small>same size, fills the view</small></button>
+            <button id="tidy-by-tag" title="Gather & pack each tag into its own clean non-overlapping area on the board (Ctrl+Z undoes)">Group by tag <small>organize tagged items into separate areas</small></button>
             <label class="menu-check" title="How much Pack and Justify may resize a video">Resize up to <select id="tidy-slack"><option value="0">0 %</option><option value="0.1">10 %</option><option value="0.25">25 %</option><option value="0.5">50 %</option></select></label>
           </div>
         </div>
@@ -849,7 +859,24 @@
   <script src="lib/collide.js"></script>
   <script src="lib/swap.js"></script>
   <script src="lib/recent.js"></script>
+  <div id="gdoc-modal" class="modal" hidden>
+    <div class="modal-card gdoc-modal-card">
+      <h3>Add Live Google Doc</h3>
+      <p class="gdoc-modal-note">In Google Docs (in your browser), click <b>Share → Anyone with the link → Editor</b>, then paste the link below. Edits autosync live in both directions without needing to sign into Google inside Ozy (Google blocks account sign-in inside embedded desktop WebViews).</p>
+      <form id="gdoc-form" class="gdoc-form">
+        <input id="gdoc-url-input" type="url" placeholder="https://docs.google.com/document/d/…" spellcheck="false" autocomplete="off">
+        <button type="submit" class="primary">Add to board</button>
+      </form>
+      <div class="gdoc-modal-actions">
+        <button id="gdoc-open-browser" type="button" title="Open Google Docs in your default browser so you can create or share a link">Open Google Docs in Browser</button>
+        <button id="gdoc-cancel" type="button" style="margin-left:auto">Cancel</button>
+      </div>
+    </div>
+  </div>
+
   <script src="lib/favorites.js"></script>
+  <script src="lib/tags.js"></script>
+  <script src="lib/gdocs.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

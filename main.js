@@ -277,8 +277,11 @@ function createWindow() {
       sandbox: false,
       spellcheck: false,
       webSecurity: true,
+      webviewTag: true,
     },
   });
+
+  attachGoogleDocsWebviewGuard(win.webContents);
 
   win.loadURL(`http://127.0.0.1:${uiPort}/index.html`);
 
@@ -300,6 +303,7 @@ function createWindow() {
     win = null;
     for (const v of views.values()) if (!v.isDestroyed()) v.close();
     if (typeof rmWin !== 'undefined' && rmWin && !rmWin.isDestroyed()) rmWin.close();
+    if (typeof gdocsAuthWin !== 'undefined' && gdocsAuthWin && !gdocsAuthWin.isDestroyed()) gdocsAuthWin.close();
   });
 }
 
@@ -2782,3 +2786,98 @@ ipcMain.handle('reels-open-folder', async () => {
   const err = await require('electron').shell.openPath(dir);
   return { ok: !err, error: err || '' };
 });
+
+// ---- Live Google Docs tiles (isolated persistent session) ----
+const GoogleDocs = require('./lib/gdocs');
+const GDOCS_PARTITION = 'persist:gdocs';
+let gdocsAuthWin = null;
+let gdocsSessionReady = false;
+
+function gdocsSession() {
+  const ses = session.fromPartition(GDOCS_PARTITION);
+  gdocsSessionReady = true;
+  return ses;
+}
+
+function attachGoogleDocsWebviewGuard(parentWebContents) {
+  if (!parentWebContents) return;
+  parentWebContents.on('will-attach-webview', (event, webPreferences, params) => {
+    // Only allow our dedicated Google Docs partition & https Google URLs
+    delete webPreferences.preload;
+    delete webPreferences.preloadURL;
+    webPreferences.nodeIntegration = false;
+    webPreferences.contextIsolation = true;
+    webPreferences.sandbox = true;
+    webPreferences.webSecurity = true;
+    webPreferences.partition = GDOCS_PARTITION;
+    if (params.partition !== GDOCS_PARTITION || !GoogleDocs.isAllowedNavUrl(params.src || '')) {
+      event.preventDefault();
+      return;
+    }
+    gdocsSession();
+  });
+}
+
+app.on('web-contents-created', (_event, contents) => {
+  if (contents.getType() !== 'webview') return;
+  contents.setWindowOpenHandler(({ url }) => {
+    if (GoogleDocs.isAllowedNavUrl(url)) {
+      return {
+        action: 'allow',
+        overrideBrowserWindowOptions: {
+          width: 540,
+          height: 680,
+          autoHideMenuBar: true,
+          webPreferences: {
+            partition: GDOCS_PARTITION,
+            contextIsolation: true,
+            nodeIntegration: false,
+            sandbox: true,
+          },
+        },
+      };
+    }
+    if (/^https?:\/\//i.test(url)) require('electron').shell.openExternal(url);
+    return { action: 'deny' };
+  });
+});
+
+app.on('before-quit', () => {
+  if (gdocsSessionReady) {
+    try { gdocsSession().cookies.flushStore().catch(() => {}); } catch {}
+  }
+});
+
+ipcMain.handle('gdocs-sign-in', () => {
+  gdocsSession();
+  if (gdocsAuthWin && !gdocsAuthWin.isDestroyed()) {
+    gdocsAuthWin.focus();
+    return { ok: true };
+  }
+  gdocsAuthWin = new BrowserWindow({
+    width: 520,
+    height: 680,
+    title: 'Sign in to Google (for Ozy Google Docs)',
+    autoHideMenuBar: true,
+    webPreferences: {
+      partition: GDOCS_PARTITION,
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  });
+  gdocsAuthWin.loadURL('https://docs.google.com/document/u/0/');
+  gdocsAuthWin.on('closed', () => {
+    gdocsAuthWin = null;
+    try { gdocsSession().cookies.flushStore().catch(() => {}); } catch {}
+    if (win && !win.isDestroyed()) win.webContents.send('gdocs-auth-updated');
+  });
+  return { ok: true };
+});
+
+ipcMain.handle('gdocs-open-external', (_e, url) => {
+  if (!GoogleDocs.isAllowedNavUrl(url)) return false;
+  require('electron').shell.openExternal(url);
+  return true;
+});
+
