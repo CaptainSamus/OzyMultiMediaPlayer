@@ -3462,9 +3462,11 @@ function startResize(tile, corner, e) {
   // Linked mode can push neighbours, so remember every board rect
   const undoEntry = onBoard ? recordResize(tiles.filter((t) => t.board)) : recordGResize(tile);
   const fixed = new Set(members || [tile]);
-  // Push neighbours off (the standard): growing into something stops where it touches (2026-11-19)
+  // Push neighbours off (the standard): growing into something stops where it touches (2026-11-19).
+  // Items inside a Tag Frame are allowed to resize freely so packed grids/carousels never feel locked down.
+  const inTagFrame = !!(tile.frameId || (members && members.some((m) => m.frameId)));
   const fixedList = [...fixed], blockIdx = fixedList.map((t, i) => (blocksMoves(t) ? i : -1)).filter((i) => i >= 0);
-  const stopObst = onBoard && !tile.frame && blockIdx.length > 0 ? stopObstacles(fixed) : [];
+  const stopObst = onBoard && !tile.frame && !inTagFrame && blockIdx.length > 0 ? stopObstacles(fixed) : [];
   const stopBefore = onBoard ? blockIdx.map((i) => ({ ...fixedList[i].board })) : [];
   const stops = (ev) => onBoard && !board.linked && !ev.altKey && stopObst.length > 0 && blockIdx.length > 0;
   const nowRects = () => blockIdx.map((i) => fixedList[i].board);
@@ -3580,6 +3582,17 @@ function startResize(tile, corner, e) {
         layoutTile(tile);
       }
       if (board.linked && !ev.altKey) resolveOverlaps(fixed);
+      // Live-expand / shrink any Tag Frame whose member tile is being resized
+      if (inTagFrame) {
+        const liveFrames = new Set();
+        for (const m of (members || [tile])) {
+          if (m.frameId) {
+            const f = tileById(m.frameId);
+            if (f && f.frame && f.frame.tag && f.board) liveFrames.add(f);
+          }
+        }
+        for (const f of liveFrames) fitTagFrame(f, { pushOthers: true });
+      }
     } else {
       setTileGalleryH(tile, h); // gallery: just this tile
     }
@@ -3624,6 +3637,8 @@ function attachTileDrag(tile) {
     if (tile.type !== 'text' && tile.type !== 'line') {
       const rmFrame = removeFromFrameMenuItem(tile);
       if (rmFrame) items.unshift(rmFrame);
+      const sendItems = sendToFrameMenuItems(tile);
+      if (sendItems.length) items.unshift(...sendItems);
       items.unshift(tagMenuItem(tile));
     }
     showRowMenu(e, items);
@@ -5417,6 +5432,7 @@ function addImageTile(filePath, state = {}, at = null) {
     e.preventDefault(); e.stopPropagation();
     showRowMenu(e, [
       tagMenuItem(tile),
+      ...sendToFrameMenuItems(tile),
       ...(removeFromFrameMenuItem(tile) ? [removeFromFrameMenuItem(tile)] : []),
       ['Crop…', () => beginCrop(tile)],
       [tile.crop && tile.crop.guessed ? 'Reset crop (Miro\'s crop position was guessed)' : 'Reset crop', () => resetCrop(tile), !tile.crop],
@@ -12787,6 +12803,48 @@ function removeFromFrameMenuItem(tile) {
   return [label, () => removeFromTagFrame(list)];
 }
 
+function sendTilesToTagFrame(list, frameTile) {
+  if (!isBoard() || !viewMayEdit() || !frameTile || !frameTile.frame || !frameTile.board) return;
+  const targets = (list || []).filter((t) => t && t.board && !t.locked && t.type !== 'text' && t.type !== 'line' && t.frameId !== frameTile.id);
+  if (!targets.length) return;
+  const oldFrames = new Set();
+  const entry = recordResize(tiles.filter((t) => t.board && !t.locked));
+  for (const t of targets) {
+    if (t.frameId) {
+      const prev = tileById(t.frameId);
+      if (prev && prev !== frameTile && prev.frame && prev.frame.tag) oldFrames.add(prev);
+    }
+    placeTileIntoTagFrame(t, frameTile);
+  }
+  for (const prev of oldFrames) fitTagFrame(prev, { pushOthers: false });
+  finishRects(entry);
+  for (const t of targets) pulseTile(t);
+  setStatus(`Sent ${targets.length} item${targets.length === 1 ? '' : 's'} to #${frameTile.frame.tag} frame (Ctrl+Z undoes)`, 3000);
+}
+
+function sendToFrameMenuItems(tile) {
+  if (!tile || !isBoard() || IS_VIEW) return [];
+  const list = selection.has(tile) && selection.size > 1
+    ? [...selection].filter((t) => tiles.includes(t) && t.board && !t.locked && t.type !== 'text' && t.type !== 'line')
+    : [tile];
+  if (!list.length) return [];
+  const seen = new Set();
+  const items = [];
+  for (const t of list) {
+    for (const tag of Tags.fromRecord(t)) {
+      if (seen.has(tag)) continue;
+      seen.add(tag);
+      const f = findTagFrame(tag);
+      if (!f || !f.board) continue;
+      const toSend = list.filter((x) => x.frameId !== f.id);
+      if (!toSend.length) continue;
+      const label = toSend.length > 1 ? `Send ${toSend.length} items to Frame (#${tag})` : `Send to Frame (#${tag})`;
+      items.push([label, () => sendTilesToTagFrame(toSend, f)]);
+    }
+  }
+  return items;
+}
+
 // Snugly expand/shrink a Blender-style Tag Frame around its members (with generous negative space) and push nearby frames away
 function fitTagFrame(frameTile, { pad = TAG_FRAME_PAD, topPad = TAG_FRAME_TOP, pushOthers = true } = {}) {
   if (!frameTile || !frameTile.frame || !frameTile.board) return;
@@ -14465,6 +14523,50 @@ function addReelToBoard(reel) {
   if (!reel || !reel.filePath || !viewMayEdit()) return;
   const wasEmpty = tiles.length === 0;
   const targetFrame = isBoard() ? activeTagFrame() : null;
+  const isImage = reel.mediaType === 'image' || /\.(jpe?g|png|webp|gif)$/i.test(reel.filePath);
+  if (isImage) {
+    const paths = (Array.isArray(reel.filePaths) && reel.filePaths.length) ? reel.filePaths : [reel.filePath];
+    const added = [];
+    for (const fp of paths) {
+      const t = addImageTile(fp);
+      if (!t) continue;
+      if (targetFrame) placeTileIntoTagFrame(t, targetFrame);
+      else if (isBoard()) placeTileInViewportCenter(t, 4 / 5);
+      added.push(t);
+    }
+    if (!added.length) return;
+    if (!targetFrame && isBoard() && added.length > 1) {
+      // Arrange carousel slides cleanly in a compact grid centered right in the viewport
+      const gr = grid.getBoundingClientRect();
+      const z = Math.max(board.zoom || 1, 0.001);
+      const center = toCanvas(gr.left + gr.width / 2, gr.top + gr.height / 2);
+      const cols = Math.min(added.length, Math.ceil(Math.sqrt(added.length)));
+      const rows = Math.ceil(added.length / cols);
+      const gap = LINK_GAP;
+      // Fit entire grid comfortably within ~72% of viewport width & ~70% of viewport height
+      const maxGridW = (gr.width * 0.72) / z;
+      const maxGridH = (gr.height * 0.70) / z;
+      const aspect = 4 / 5;
+      let cellH = Math.min((maxGridH - (rows - 1) * gap) / rows, ((maxGridW - (cols - 1) * gap) / cols) / aspect);
+      cellH = Math.max(80 / z, cellH);
+      const cellW = cellH * aspect;
+      const totalW = cols * cellW + (cols - 1) * gap;
+      const totalH = rows * cellH + (rows - 1) * gap;
+      const x0 = center.x - totalW / 2, y0 = center.y - totalH / 2;
+      added.forEach((t, i) => {
+        t.board = { x: Math.round(x0 + (i % cols) * (cellW + gap)), y: Math.round(y0 + Math.floor(i / cols) * (cellH + gap)), w: Math.round(cellW), h: Math.round(cellH) };
+        layoutTile(t);
+      });
+    }
+    layoutTiles();
+    if (wasEmpty && tiles.length) scheduleFit();
+    if (isBoard() && !targetFrame) setSelection(added);
+    markOnBoard();
+    setStatus(targetFrame
+      ? `Added ${added.length} Instagram photo${added.length === 1 ? '' : 's'} into #${targetFrame.frame.tag} frame`
+      : `Added ${added.length} Instagram photo${added.length === 1 ? '' : 's'} to board`, 2500);
+    return;
+  }
   const t = addVideo(reel.filePath);
   if (!t) return;
   if (targetFrame) {
@@ -14726,6 +14828,7 @@ function addGoogleDocTile(rawUrl, { title = '', gdocTheme = 'light', gdocZoom = 
       [tile.gdocEditing ? 'Exit Edit mode' : 'Edit live', () => setGdocEditing(tile, !tile.gdocEditing)],
       [tile.gdocTheme === 'dark' ? 'Light mode (white paper)' : 'Dark mode (black paper)', () => setGdocTheme(tile, tile.gdocTheme === 'dark' ? 'light' : 'dark')],
       tagMenuItem(tile),
+      ...sendToFrameMenuItems(tile),
       ...(removeFromFrameMenuItem(tile) ? [removeFromFrameMenuItem(tile)] : []),
       ['Reload Google Doc', () => { try { wv.reload(); } catch {} }],
       ['Open in browser', () => { if (window.api.gdocsOpenExternal) window.api.gdocsOpenExternal(tile.url); }],

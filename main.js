@@ -2606,6 +2606,84 @@ function scheduleReelsReconnect() {
   }, wait);
 }
 
+function pickBestThumbUrl(entry) {
+  if (!entry || typeof entry !== 'object') return '';
+  if (Array.isArray(entry.thumbnails) && entry.thumbnails.length) {
+    const sorted = entry.thumbnails
+      .filter((t) => t && typeof t.url === 'string' && /^https?:\/\//i.test(t.url))
+      .slice()
+      .sort((a, b) => ((Number(b.width) || 0) * (Number(b.height) || 0)) - ((Number(a.width) || 0) * (Number(a.height) || 0)));
+    if (sorted.length) return sorted[0].url;
+  }
+  return typeof entry.thumbnail === 'string' && /^https?:\/\//i.test(entry.thumbnail) ? entry.thumbnail : '';
+}
+
+function reelsDownloadPhotosFallback(reel, safeId, dir) {
+  return new Promise((resolve) => {
+    const ytdlp = binPath('yt-dlp');
+    const args = ['--no-warnings', '--ignore-no-formats-error', '--dump-single-json', reel.url];
+    let out = '', errTail = '';
+    const child = spawn(ytdlp, args, { windowsHide: true });
+    child.stdout.on('data', (d) => { out += d.toString(); });
+    child.stderr.on('data', (d) => { errTail = (errTail + d.toString()).slice(-1200); });
+    child.on('error', (err) => resolve({ ok: false, error: String(err && err.message || err) }));
+    child.on('close', async () => {
+      try {
+        const jsonStart = out.indexOf('{');
+        if (jsonStart < 0) return resolve({ ok: false, error: 'Could not read Instagram post photos.' });
+        const info = JSON.parse(out.slice(jsonStart));
+        const entries = Array.isArray(info.entries) && info.entries.length ? info.entries : [info];
+        const urls = [];
+        const seen = new Set();
+        for (const ent of entries) {
+          const u = pickBestThumbUrl(ent);
+          if (u && !seen.has(u)) { seen.add(u); urls.push(u); }
+        }
+        if (!urls.length) return resolve({ ok: false, error: 'No photos or videos found in this Instagram post.' });
+
+        const saved = [];
+        let thumbDataUrl = reel.thumbDataUrl || '';
+        for (let i = 0; i < urls.length; i++) {
+          const ctl = new AbortController();
+          const timer = setTimeout(() => ctl.abort(), 15000);
+          try {
+            const res = await fetch(urls[i], { signal: ctl.signal });
+            if (!res.ok) continue;
+            const buf = Buffer.from(await res.arrayBuffer());
+            if (!buf.length) continue;
+            const img = nativeImage.createFromBuffer(buf);
+            const fname = urls.length === 1 ? `${safeId}.jpg` : `${safeId}_${i + 1}.jpg`;
+            const dest = path.join(dir, fname);
+            if (!img.isEmpty()) {
+              fs.writeFileSync(dest, img.toJPEG(92));
+              if (!thumbDataUrl) {
+                const sz = img.getSize();
+                const resized = sz.width > 160 ? img.resize({ width: 160, quality: 'good' }) : img;
+                const jpg = resized.toJPEG(78);
+                if (jpg && jpg.length <= 140 * 1024) thumbDataUrl = `data:image/jpeg;base64,${jpg.toString('base64')}`;
+              }
+            } else {
+              fs.writeFileSync(dest, buf);
+            }
+            saved.push(dest);
+          } catch {} finally {
+            clearTimeout(timer);
+          }
+        }
+        if (!saved.length) return resolve({ ok: false, error: 'Could not download photos from this Instagram post.' });
+        const rawTitle = String(info.title || info.description || '').replace(/\s+/g, ' ').trim();
+        const title = rawTitle ? rawTitle.slice(0, 180) : (saved.length > 1 ? `Instagram Carousel (${saved.length} photos)` : 'Instagram Photo');
+        const rawUser = String(info.channel || info.uploader || info.uploader_id || '').trim();
+        const creator = rawUser ? (rawUser.startsWith('@') ? rawUser : `@${rawUser}`) : (reel.creator || '');
+        resolve({ ok: true, mediaType: 'image', filePath: saved[0], filePaths: saved, title, creator, duration: 0, thumbDataUrl });
+      } catch (e) {
+        logTool('yt-dlp reel photo fallback', args, e, errTail);
+        resolve({ ok: false, error: 'Could not download this Instagram post — click Retry to try again.' });
+      }
+    });
+  });
+}
+
 function reelsDownloadOne(reel) {
   return new Promise((resolve) => {
     const ytdlp = binPath('yt-dlp');
@@ -2638,6 +2716,11 @@ function reelsDownloadOne(reel) {
     child.on('error', (err) => resolve({ ok: false, error: String(err && err.message || err) }));
     child.on('close', (code) => {
       if (code !== 0) {
+        // Photo-only Instagram posts and photo carousels have no video formats; download their photos instead!
+        if (/No video formats found|There is no video in this post/i.test(tail)) {
+          reelsDownloadPhotosFallback(reel, safeId, dir).then(resolve);
+          return;
+        }
         logTool('yt-dlp reel download', args, new Error('exit ' + code), tail);
         const msg = /login|cookies|private|rate-limit/i.test(tail)
           ? 'Instagram requires login or blocked this Reel (private account or rate limit).'
@@ -2710,7 +2793,9 @@ async function reelsPumpDownloads() {
           ...next,
           status: 'ready',
           error: '',
+          mediaType: res.mediaType || 'video',
           filePath: res.filePath,
+          filePaths: res.filePaths || [],
           title: res.title || next.title,
           creator: res.creator || next.creator,
           duration: res.duration || next.duration,
@@ -2763,8 +2848,11 @@ ipcMain.handle('reels-retry', (_e, id) => {
 ipcMain.handle('reels-remove', (_e, id) => {
   const store = reelsReadStore();
   const { store: next, removed } = Reels.removeReel(store, id);
-  if (removed && removed.filePath) {
-    try { if (fs.existsSync(removed.filePath)) fs.unlinkSync(removed.filePath); } catch {}
+  if (removed) {
+    const toDel = new Set([...(Array.isArray(removed.filePaths) ? removed.filePaths : []), ...(removed.filePath ? [removed.filePath] : [])]);
+    for (const fp of toDel) {
+      try { if (fp && fs.existsSync(fp)) fs.unlinkSync(fp); } catch {}
+    }
   }
   reelsWriteStore(next);
   const data = reelsBroadcast(next);
