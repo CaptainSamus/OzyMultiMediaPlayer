@@ -1680,10 +1680,11 @@ body.resizing .tile.gdoc .gdoc-shield { display: flex !important; }
 .lt-add input::placeholder { color: inherit; opacity: 0.45; }
 .lt-add input:focus { border-style: solid; border-color: var(--accent); background: color-mix(in srgb, var(--accent) 6%, transparent); }
 .lt-dark .lt-ic img { background: rgba(255, 255, 255, 0.92); padding: 0.1em; border-radius: 0.25em; box-sizing: content-box; width: 1em; height: 1em; }
-/* tiers (2026-11-17): S gold, A blue, B grey; a row without one is a little quieter */
-.lt-c-tier { width: 2.7em; }
+/* tiers (2026-11-17; DBZ Super Saiyan tiers above S added 2026-12-22):
+   B grey, A blue, S gold → SSJ yellow → SSG red → SSB blue → Rosé pink → UI silver/white → UE purple */
+.lt-c-tier { width: 3.4em; }
 .lt-table td.lt-tier-td { padding: 0.25em 0.2em; text-align: center; border-left: none; }
-.lt-tier { all: unset; box-sizing: border-box; display: inline-flex; align-items: center; justify-content: center; width: 1.8em; height: 1.5em; border-radius: 0.35em; font-size: 0.85em; font-weight: 700; cursor: pointer; border: 1px dashed color-mix(in srgb, currentColor 30%, transparent); opacity: 0.45; }
+.lt-tier { all: unset; box-sizing: border-box; display: inline-flex; align-items: center; justify-content: center; width: auto; min-width: 1.9em; height: 1.55em; padding: 0 0.35em; border-radius: 0.35em; font-size: 0.8em; font-weight: 700; letter-spacing: 0.02em; cursor: pointer; border: 1px dashed color-mix(in srgb, currentColor 30%, transparent); opacity: 0.45; white-space: nowrap; }
 .lt-tier:hover { opacity: 1; }
 .lt-tier:disabled { cursor: default; }
 tr.tier-none .lt-tier:disabled { visibility: hidden; }
@@ -1695,7 +1696,97 @@ tr.tier-B .lt-tier { background: color-mix(in srgb, currentColor 16%, transparen
 .lt-table tbody tr.tier-S td:first-child { box-shadow: inset 0.22em 0 0 #EF9F27; }
 .lt-table tbody tr.tier-A td:first-child { box-shadow: inset 0.22em 0 0 #378ADD; }
 .lt-table tbody tr.tier-S .lt-open { font-weight: 800; }
-.lt:has(tr.tier-S, tr.tier-A, tr.tier-B) tr.tier-none .lt-open, .lt:has(tr.tier-S, tr.tier-A, tr.tier-B) tr.tier-none .lt-site { opacity: 0.72; }
+
+/* DBZ Super Saiyan aura animations for bookmark rows above S */
+@keyframes lt-aura-ssj {
+  0%, 100% { box-shadow: inset 0.28em 0 0 #ffe033, inset 0 0 0.65em rgba(255, 224, 51, 0.55); }
+  50% { box-shadow: inset 0.36em 0 0 #fff7a8, inset 0 0 1.25em rgba(255, 200, 0, 0.85); }
+}
+@keyframes lt-aura-ssg {
+  0%, 100% { box-shadow: inset 0.28em 0 0 #ff3b30, inset 0 0 0.7em rgba(255, 59, 48, 0.58); }
+  50% { box-shadow: inset 0.36em 0 0 #ff9a3c, inset 0 0 1.3em rgba(255, 45, 35, 0.88); }
+}
+@keyframes lt-aura-ssb {
+  0%, 100% { box-shadow: inset 0.28em 0 0 #00d4ff, inset 0 0 0.75em rgba(0, 212, 255, 0.62); }
+  50% { box-shadow: inset 0.38em 0 0 #b8f5ff, inset 0 0 1.35em rgba(0, 170, 255, 0.92); }
+}
+@keyframes lt-aura-rose {
+  0%, 100% { box-shadow: inset 0.28em 0 0 #ff4fa3, inset 0 0 0.75em rgba(255, 79, 163, 0.62); }
+  50% { box-shadow: inset 0.38em 0 0 #ffc7e4, inset 0 0 1.35em rgba(255, 35, 145, 0.92); }
+}
+@keyframes lt-aura-ui {
+  0%, 100% { box-shadow: inset 0.3em 0 0 #e8f4ff, inset 0 0 0.85em rgba(220, 240, 255, 0.7); }
+  50% { box-shadow: inset 0.42em 0 0 #ffffff, inset 0 0 1.55em rgba(155, 205, 255, 0.95); }
+}
+@keyframes lt-aura-ue {
+  0%, 100% { box-shadow: inset 0.3em 0 0 #a855f7, inset 0 0 0.85em rgba(168, 85, 247, 0.68); }
+  50% { box-shadow: inset 0.42em 0 0 #e9c9ff, inset 0 0 1.55em rgba(147, 51, 234, 0.95); }
+}
+
+/* Badges */
+tr.tier-SSJ .lt-tier { background: linear-gradient(135deg, #fff078, #ffbe0b); color: #4a2d00; border: 1px solid #fff6a8; opacity: 1; font-weight: 800; box-shadow: 0 0 0.55em rgba(255, 224, 51, 0.8); }
+tr.tier-SSG .lt-tier { background: linear-gradient(135deg, #ff7043, #d91c1c); color: #fff4ef; border: 1px solid #ffb499; opacity: 1; font-weight: 800; box-shadow: 0 0 0.6em rgba(255, 59, 48, 0.85); }
+tr.tier-SSB .lt-tier { background: linear-gradient(135deg, #5ef2ff, #0077ff); color: #021d33; border: 1px solid #d4faff; opacity: 1; font-weight: 800; box-shadow: 0 0 0.65em rgba(0, 212, 255, 0.9); }
+tr.tier-ROSE .lt-tier { background: linear-gradient(135deg, #ff99cc, #d61f69); color: #fff0f7; border: 1px solid #ffd6eb; opacity: 1; font-weight: 800; box-shadow: 0 0 0.65em rgba(255, 79, 163, 0.9); }
+tr.tier-UI .lt-tier { background: linear-gradient(135deg, #ffffff, #b8d8ff); color: #162338; border: 1px solid #ffffff; opacity: 1; font-weight: 800; box-shadow: 0 0 0.75em rgba(220, 240, 255, 0.95), 0 0 1.2em rgba(130, 190, 255, 0.55); }
+tr.tier-UE .lt-tier { background: linear-gradient(135deg, #d8a6ff, #6d28d9); color: #faf2ff; border: 1px solid #f0dcff; opacity: 1; font-weight: 800; box-shadow: 0 0 0.75em rgba(168, 85, 247, 0.95), 0 0 1.2em rgba(109, 40, 217, 0.6); }
+
+/* Glowing row fills & left ki edge */
+.lt-table tbody tr.tier-SSJ td { background: linear-gradient(90deg, rgba(255, 224, 51, 0.24), rgba(255, 180, 0, 0.08) 70%, rgba(255, 224, 51, 0.03)); }
+.lt-table tbody tr.tier-SSJ:hover td { background: linear-gradient(90deg, rgba(255, 224, 51, 0.34), rgba(255, 180, 0, 0.14) 70%, rgba(255, 224, 51, 0.07)); }
+.lt-table tbody tr.tier-SSJ td:first-child { animation: lt-aura-ssj 1.1s ease-in-out infinite; }
+.lt-table tbody tr.tier-SSJ .lt-open { font-weight: 800; color: #fff5a8; text-shadow: 0 0 0.45em rgba(255, 215, 0, 0.55); }
+
+.lt-table tbody tr.tier-SSG td { background: linear-gradient(90deg, rgba(255, 59, 48, 0.25), rgba(255, 120, 40, 0.09) 70%, rgba(255, 59, 48, 0.03)); }
+.lt-table tbody tr.tier-SSG:hover td { background: linear-gradient(90deg, rgba(255, 59, 48, 0.35), rgba(255, 120, 40, 0.15) 70%, rgba(255, 59, 48, 0.07)); }
+.lt-table tbody tr.tier-SSG td:first-child { animation: lt-aura-ssg 0.95s ease-in-out infinite; }
+.lt-table tbody tr.tier-SSG .lt-open { font-weight: 800; color: #ffd4ce; text-shadow: 0 0 0.45em rgba(255, 59, 48, 0.6); }
+
+.lt-table tbody tr.tier-SSB td { background: linear-gradient(90deg, rgba(0, 212, 255, 0.24), rgba(0, 110, 255, 0.09) 70%, rgba(0, 212, 255, 0.03)); }
+.lt-table tbody tr.tier-SSB:hover td { background: linear-gradient(90deg, rgba(0, 212, 255, 0.34), rgba(0, 110, 255, 0.15) 70%, rgba(0, 212, 255, 0.08)); }
+.lt-table tbody tr.tier-SSB td:first-child { animation: lt-aura-ssb 0.9s ease-in-out infinite; }
+.lt-table tbody tr.tier-SSB .lt-open { font-weight: 800; color: #d8f8ff; text-shadow: 0 0 0.5em rgba(0, 212, 255, 0.65); }
+
+.lt-table tbody tr.tier-ROSE td { background: linear-gradient(90deg, rgba(255, 79, 163, 0.24), rgba(214, 31, 105, 0.09) 70%, rgba(255, 79, 163, 0.03)); }
+.lt-table tbody tr.tier-ROSE:hover td { background: linear-gradient(90deg, rgba(255, 79, 163, 0.34), rgba(214, 31, 105, 0.15) 70%, rgba(255, 79, 163, 0.08)); }
+.lt-table tbody tr.tier-ROSE td:first-child { animation: lt-aura-rose 0.95s ease-in-out infinite; }
+.lt-table tbody tr.tier-ROSE .lt-open { font-weight: 800; color: #ffe0f0; text-shadow: 0 0 0.5em rgba(255, 79, 163, 0.65); }
+
+.lt-table tbody tr.tier-UI td { background: linear-gradient(90deg, rgba(232, 244, 255, 0.26), rgba(142, 197, 255, 0.11) 70%, rgba(232, 244, 255, 0.04)); }
+.lt-table tbody tr.tier-UI:hover td { background: linear-gradient(90deg, rgba(232, 244, 255, 0.36), rgba(142, 197, 255, 0.17) 70%, rgba(232, 244, 255, 0.08)); }
+.lt-table tbody tr.tier-UI td:first-child { animation: lt-aura-ui 1.3s ease-in-out infinite; }
+.lt-table tbody tr.tier-UI .lt-open { font-weight: 800; color: #ffffff; text-shadow: 0 0 0.6em rgba(185, 222, 255, 0.85), 0 0 1em rgba(255, 255, 255, 0.45); }
+
+.lt-table tbody tr.tier-UE td { background: linear-gradient(90deg, rgba(168, 85, 247, 0.28), rgba(109, 40, 217, 0.11) 70%, rgba(168, 85, 247, 0.04)); }
+.lt-table tbody tr.tier-UE:hover td { background: linear-gradient(90deg, rgba(168, 85, 247, 0.38), rgba(109, 40, 217, 0.18) 70%, rgba(168, 85, 247, 0.09)); }
+.lt-table tbody tr.tier-UE td:first-child { animation: lt-aura-ue 0.82s ease-in-out infinite; }
+.lt-table tbody tr.tier-UE .lt-open { font-weight: 800; color: #f2e2ff; text-shadow: 0 0 0.6em rgba(168, 85, 247, 0.8); }
+
+/* Keep link text readable on light boards */
+.lt:not(.lt-dark) .lt-table tbody tr.tier-SSJ .lt-open { color: #6e4800; text-shadow: none; }
+.lt:not(.lt-dark) .lt-table tbody tr.tier-SSG .lt-open { color: #7f1d1d; text-shadow: none; }
+.lt:not(.lt-dark) .lt-table tbody tr.tier-SSB .lt-open { color: #0c4a6e; text-shadow: none; }
+.lt:not(.lt-dark) .lt-table tbody tr.tier-ROSE .lt-open { color: #831843; text-shadow: none; }
+.lt:not(.lt-dark) .lt-table tbody tr.tier-UI .lt-open { color: #1e293b; text-shadow: none; }
+.lt:not(.lt-dark) .lt-table tbody tr.tier-UE .lt-open { color: #4c1d95; text-shadow: none; }
+
+@media (prefers-reduced-motion: reduce) {
+  .lt-table tbody tr.tier-SSJ td:first-child,
+  .lt-table tbody tr.tier-SSG td:first-child,
+  .lt-table tbody tr.tier-SSB td:first-child,
+  .lt-table tbody tr.tier-ROSE td:first-child,
+  .lt-table tbody tr.tier-UI td:first-child,
+  .lt-table tbody tr.tier-UE td:first-child { animation: none; }
+  .lt-table tbody tr.tier-SSJ td:first-child { box-shadow: inset 0.3em 0 0 #ffe033; }
+  .lt-table tbody tr.tier-SSG td:first-child { box-shadow: inset 0.3em 0 0 #ff3b30; }
+  .lt-table tbody tr.tier-SSB td:first-child { box-shadow: inset 0.3em 0 0 #00d4ff; }
+  .lt-table tbody tr.tier-ROSE td:first-child { box-shadow: inset 0.3em 0 0 #ff4fa3; }
+  .lt-table tbody tr.tier-UI td:first-child { box-shadow: inset 0.3em 0 0 #e8f4ff; }
+  .lt-table tbody tr.tier-UE td:first-child { box-shadow: inset 0.3em 0 0 #a855f7; }
+}
+
+.lt:has(tr.tier-UE, tr.tier-UI, tr.tier-ROSE, tr.tier-SSB, tr.tier-SSG, tr.tier-SSJ, tr.tier-S, tr.tier-A, tr.tier-B) tr.tier-none .lt-open,
+.lt:has(tr.tier-UE, tr.tier-UI, tr.tier-ROSE, tr.tier-SSB, tr.tier-SSG, tr.tier-SSJ, tr.tier-S, tr.tier-A, tr.tier-B) tr.tier-none .lt-site { opacity: 0.72; }
 
 /* =====================================================================================
    To-do lists (Mark, 2026-11-17): a goal, a progress bar, and tasks with sub-tasks. Sizes in em

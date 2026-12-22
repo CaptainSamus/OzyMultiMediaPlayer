@@ -1,7 +1,7 @@
 {
   "name": "ozy-multi-media-player",
-  "version": "0.3.60",
-  "buildVersion": "0.3.0.60",
+  "version": "0.3.61",
+  "buildVersion": "0.3.0.61",
   "description": "Ozy Multi Media Player",
   "main": "main.js",
   "private": true,
@@ -23,7 +23,7 @@
   "build": {
     "appId": "com.ozy.multimediaplayer",
     "productName": "Ozy Multi Media Player",
-    "buildVersion": "0.3.0.60",
+    "buildVersion": "0.3.0.61",
     "directories": {
       "output": "dist"
     },

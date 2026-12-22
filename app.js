@@ -6672,7 +6672,7 @@ function renderLinkTable(tile) {
   const title = mk('div', 'lt-title', l.title || LinkTable.DEFAULT_TITLE);
   title.title = canEdit ? 'Double-click to rename the list' : '';
   const tc = LinkTable.tierCounts(l.rows);
-  const tierNote = LinkTable.TIERS.filter((k) => tc[k]).map((k) => ` · ${tc[k]} ${k}`).join('');
+  const tierNote = LinkTable.TIERS.filter((k) => tc[k]).map((k) => ` · ${tc[k]} ${LinkTable.tierLabel(k)}`).join('');
   head.append(title, mk('div', 'lt-count', `${l.rows.length} link${l.rows.length === 1 ? '' : 's'}${tierNote}`));
   const table = mk('table', 'lt-table');
   const cg = mk('colgroup');
@@ -6683,7 +6683,7 @@ function renderLinkTable(tile) {
     const th = mk('th');
     const b = mk('button', 'lt-sort', label);
     b.dataset.sort = key;
-    b.title = key === 'tier' ? 'Sort by tier: S first (click again: the other way)' : `Sort by ${label.toLowerCase()} (click again: the other way)`;
+    b.title = key === 'tier' ? 'Sort by tier: Ultra Ego → Ultra Instinct → Rosé → SSB → SSG → SSJ → S → A → B (click again: the other way)' : `Sort by ${label.toLowerCase()} (click again: the other way)`;
     if (tile.linkSort && tile.linkSort.key === key) b.dataset.dir = tile.linkSort.desc ? 'desc' : 'asc';
     th.appendChild(b);
     // a divider on its right edge (Notes has none: it takes what is left)
@@ -6701,8 +6701,8 @@ function renderLinkTable(tile) {
     else ic.appendChild(iconSvg('link'));
     // the tier badge (2026-11-17): S, A, B or none; a click goes on to the next
     const tierTd = mk('td', 'lt-tier-td');
-    const tb = mk('button', 'lt-tier', r.tier || '+');
-    tb.title = canEdit ? 'Tier: click for S (the best), A, B or none. Keys 1 2 3, 0 to clear, over the row' : (r.tier ? `Tier ${r.tier}` : '');
+    const tb = mk('button', 'lt-tier', LinkTable.tierLabel(r.tier) || '+');
+    tb.title = canEdit ? `${r.tier ? LinkTable.tierName(r.tier) + ' — ' : ''}click to power up: S → SSJ → SSG → SSB → Rosé → UI → UE → A → B → clear. Keys: 1=S 2=A 3=B 4=SSJ 5=SSG 6=SSB 7=Rosé 8=UI 9=UE, 0=clear` : (r.tier ? LinkTable.tierName(r.tier) : '');
     if (!canEdit) tb.disabled = true;
     tierTd.appendChild(tb);
     const name = mk('td', 'lt-name'); name.dataset.k = 'name';
@@ -7085,7 +7085,7 @@ function linksMenuItems(tile, e) {
         changeLinks(tile, 'name from page', (l) => { const x = l.rows.find((y) => y.id === r.id); if (!x) return null; x.auto = true; x.name = ''; x.icon = ''; return l; });
         lookUpLink(r.url);
       }, !can],
-      ...[['S', 'Tier S (the best)'], ['A', 'Tier A'], ['B', 'Tier B'], ['', 'No tier']].filter(([k]) => k !== r.tier).map(([k, label]) => [label, () => setLinkTier(tile, r.id, k), !can]),
+      ...['UE', 'UI', 'ROSE', 'SSB', 'SSG', 'SSJ', 'S', 'A', 'B', ''].filter((k) => k !== r.tier).map((k) => [k ? LinkTable.tierName(k) : 'No tier', () => setLinkTier(tile, r.id, k), !can]),
       ['Move up', () => changeLinks(tile, 'move link', (l) => { l.rows = LinkTable.moveRow(l.rows, r.id, -1); return l; }), !can || i <= 0],
       ['Move down', () => changeLinks(tile, 'move link', (l) => { l.rows = LinkTable.moveRow(l.rows, r.id, 1); return l; }), !can || i >= tile.links.rows.length - 1],
       ['Remove link', () => changeLinks(tile, 'remove link', (l) => { l.rows = l.rows.filter((x) => x.id !== r.id); return l; }), !can],
@@ -7113,15 +7113,15 @@ const linksTileAt = (x, y) => {
   return null;
 };
 document.getElementById('add-links').addEventListener('click', () => addLinksBlock(viewCentreWorld()));
-// 1 2 3 give the row under the mouse tier S A B, 0 clears it (ahead of the board's own keys)
+// 1=S 2=A 3=B, 4=SSJ 5=SSG 6=SSB 7=Rosé 8=UI 9=UE, 0 clears the row under the mouse (ahead of the board's own keys)
 window.addEventListener('keydown', (e) => {
-  if (e.ctrlKey || e.metaKey || e.altKey || !/^[0-3]$/.test(e.key)) return;
+  if (e.ctrlKey || e.metaKey || e.altKey || !/^[0-9]$/.test(e.key)) return;
   const tag = (e.target && e.target.tagName) || '';
   if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target && e.target.isContentEditable)) return;
   const t = hoveredTile;
   if (!t || !t.links || !t.ltHoverRow || !linkRow(t, t.ltHoverRow) || IS_VIEW || t.locked) return;
   e.preventDefault(); e.stopImmediatePropagation();
-  setLinkTier(t, t.ltHoverRow, e.key === '0' ? '' : LinkTable.TIERS[Number(e.key) - 1]);
+  setLinkTier(t, t.ltHoverRow, e.key === '0' ? '' : LinkTable.TIER_KEYS[Number(e.key)]);
 }, true);
 
 // ---------- to-do blocks (Mark, 2026-11-17) ----------
