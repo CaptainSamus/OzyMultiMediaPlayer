@@ -84,6 +84,7 @@ function newTileId(wanted) {
 }
 function tileById(id) { return tiles.find((t) => t.id === id) || null; }
 let sessionPath = null;
+let boardPassword = ''; // in-memory password for the current board (never written to settings/logs)
 let statusTimer = null;
 let hoveredTile = null; // tile under the mouse, for per-video keyboard shortcuts
 
@@ -212,6 +213,7 @@ function updateChrome() {
   if (IS_VIEW) document.title = `Ozy view ${window.OZY_VIEW} – ${viewSessionName || 'Unsaved session'}`;
   else document.title = `${name} – Ozy Multi Media Player${appVersion ? ' ' + appVersion : ''}`;
   if (typeof updateBoardName === 'function') updateBoardName(); // (the name in the top-left panel)
+  if (typeof updateBoardLockUI === 'function') updateBoardLockUI();
   refreshToolbarToggles();
   scheduleFavorites(); // a tile came or went: the Favorites list follows
   try { scheduleTagsRender(); } catch {}
@@ -550,9 +552,9 @@ function cullTile(t) {
   const volOff = !!v && isBoard() && (sw < 220 || sh < 150);
   if (volOff !== !!t.volOff) { t.volOff = volOff; t.el.classList.toggle('vol-off', volOff); }
 }
-function applyCulling() {
+function applyCulling(cachedRect = null) {
   if (!isBoard()) { cullView = null; for (const t of tiles) { if (t.culled) { t.culled = false; t.el.classList.remove('culled'); } if (t.tiny) { t.tiny = false; t.el.classList.remove('tiny'); } if (t.volOff) { t.volOff = false; t.el.classList.remove('vol-off'); } } return; }
-  const r = gridRect();
+  const r = cachedRect || gridRect();
   const z = board.zoom, mx = r.width * CULL_MARGIN, my = r.height * CULL_MARGIN;
   cullView = { x0: (-mx - board.panX) / z, y0: (-my - board.panY) / z, x1: (r.width + mx - board.panX) / z, y1: (r.height + my - board.panY) / z };
   for (const t of tiles) cullTile(t);
@@ -563,26 +565,64 @@ function applyCulling() {
 let lastUiScale = '', uiScaleTimer = null;
 const UI_SCALE_SETTLE_MS = 120;
 function setUiScaleNow() { clearTimeout(uiScaleTimer); uiScaleTimer = null; const ui = String(1 / board.zoom); if (ui !== lastUiScale) { lastUiScale = ui; canvas.style.setProperty('--ui-scale', ui); } }
-function applyBoardView() {
-  canvas.style.transform = `translate(${board.panX}px, ${board.panY}px) scale(${board.zoom})`;
+let lastBgSpacing = -1, boardViewRaf = 0, panCachedRect = null, panMovingTimer = null;
+let zoomGestureTimer = null, isZooming = false, zoomCachedRect = null;
+function markCanvasMoving(ms = 180) {
+  canvas.classList.add('moving');
+  clearTimeout(panMovingTimer);
+  panMovingTimer = setTimeout(() => { if (!document.body.classList.contains('panning') && !isZooming) canvas.classList.remove('moving'); }, ms);
+}
+function markZooming(ms = 180) {
+  isZooming = true;
+  if (!zoomCachedRect) zoomCachedRect = gridRect();
+  markCanvasMoving(ms + 40);
+  clearTimeout(zoomGestureTimer);
+  zoomGestureTimer = setTimeout(() => {
+    isZooming = false;
+    zoomCachedRect = null;
+    if (!document.body.classList.contains('panning')) canvas.classList.remove('moving');
+    setUiScaleNow();
+    applyCulling();
+    updateZoomUI();
+    scheduleOffscreen();
+  }, ms);
+}
+function scheduleBoardView() {
+  if (boardViewRaf) return;
+  boardViewRaf = requestAnimationFrame(() => {
+    boardViewRaf = 0;
+    applyBoardView({
+      cachedRect: panCachedRect || zoomCachedRect,
+      fastPan: document.body.classList.contains('panning') || isZooming,
+    });
+  });
+}
+function applyBoardView(opts = {}) {
+  const cachedRect = opts && opts.cachedRect ? opts.cachedRect : null;
+  const fastPan = !!(opts && opts.fastPan);
+  canvas.style.transform = `translate3d(${board.panX}px, ${board.panY}px, 0) scale(${board.zoom})`;
   if (String(1 / board.zoom) !== lastUiScale) {
-    if (!lastUiScale || lastUiScale === '1' || tiles.length < 150) setUiScaleNow(); // a small board, or the first view: at once
-    else { clearTimeout(uiScaleTimer); uiScaleTimer = setTimeout(setUiScaleNow, UI_SCALE_SETTLE_MS); }
+    // Always defer --ui-scale while actively zooming so every tile doesn't restyle/relayout per wheel tick
+    if (!lastUiScale) setUiScaleNow();
+    else if (!isZooming) {
+      if (tiles.length < 150) setUiScaleNow();
+      else { clearTimeout(uiScaleTimer); uiScaleTimer = setTimeout(setUiScaleNow, UI_SCALE_SETTLE_MS); }
+    }
   }
-  applyCulling();
+  if (!isZooming) applyCulling(cachedRect);
   if (!emptyWelcomeDismissed && tiles.length === 0 && (Math.hypot(board.panX, board.panY) >= 80 || Math.abs(board.zoom - 1) >= 0.15)) {
     dismissEmptyWelcome();
   }
   // the dots: 24 board px apart, four times wider each time they would crowd closer than 12 screen px
   let spacing = 24 * board.zoom;
   while (spacing < 12) spacing *= 4;
-  grid.style.backgroundSize = `${spacing}px ${spacing}px`;
+  if (spacing !== lastBgSpacing) { lastBgSpacing = spacing; grid.style.backgroundSize = `${spacing}px ${spacing}px`; }
   grid.style.backgroundPosition = `${board.panX}px ${board.panY}px`;
-  updateZoomUI();
+  if (!fastPan) updateZoomUI();
   updateTextToolbar(); // it floats over the board in screen space, so pan and zoom move it
   try { placeSyncBars(); } catch {} // (so do the synced groups' play bars; not yet set up while the app starts)
   try { if (miniOn) drawMiniMap(); } catch {} // (the view on the overview map; not yet set up while the app starts)
-  scheduleOffscreen();
+  if (!fastPan) scheduleOffscreen();
 }
 
 function layoutTiles() {
@@ -642,13 +682,15 @@ function setGalleryScale(scale) {
 }
 
 function zoomAt(newZoom, clientX, clientY) {
-  const r = gridRect();
+  markZooming(180);
+  const r = zoomCachedRect || gridRect();
   const mx = clientX - r.left, my = clientY - r.top;
   newZoom = clamp(newZoom, MIN_ZOOM, MAX_ZOOM);
+  if (newZoom === board.zoom) return;
   board.panX = mx - (mx - board.panX) * (newZoom / board.zoom);
   board.panY = my - (my - board.panY) * (newZoom / board.zoom);
   board.zoom = newZoom;
-  applyBoardView();
+  scheduleBoardView();
 }
 
 function zoomAtCenter(newZoom) {
@@ -743,7 +785,7 @@ function lockedMenuItems(tile) {
     items.push(['Trim pictures at these lines', () => trimAtLines(tile)]);
   }
   if (tile.type === 'line') items.push(['Select lines like this one', () => selectLinesLike(tile)]);
-  if (tile.type === 'image') items.push([REVEAL_LABEL, async () => { if (!(await window.api.showInExplorer(tile.path))) setStatus('File not found: ' + tile.path); }]);
+  if (tile.path) items.push([REVEAL_LABEL, async () => { if (!(await window.api.showInExplorer(tile.path))) setStatus('File not found: ' + tile.path); }]);
   return items;
 }
 // the locked tile a press landed on (a control on it, like a video's play button, is not the tile)
@@ -3641,6 +3683,7 @@ function attachTileDrag(tile) {
       if (sendItems.length) items.unshift(...sendItems);
       items.unshift(tagMenuItem(tile));
     }
+    if (tile.path) items.push([REVEAL_LABEL, async () => { if (!(await window.api.showInExplorer(tile.path))) setStatus('File not found: ' + tile.path); }]);
     showRowMenu(e, items);
   });
   // a locked tile has its own short menu, ahead of every other one on it (capture: before them)
@@ -3929,6 +3972,8 @@ function startPan(e) {
   const btn = e.button;
   try { grid.setPointerCapture(pid); } catch {}
   let lastX = e.clientX, lastY = e.clientY;
+  panCachedRect = gridRect();
+  canvas.classList.add('moving');
   document.body.classList.add('panning');
   const onMove = (ev) => {
     if (ev.pointerId !== pid) return;
@@ -3938,7 +3983,7 @@ function startPan(e) {
     lastX = ev.clientX; lastY = ev.clientY;
     if (!dx && !dy) return;
     board.panX += dx; board.panY += dy;
-    applyBoardView();
+    scheduleBoardView();
   };
   let ended = false;
   const onUp = () => {
@@ -3952,6 +3997,10 @@ function startPan(e) {
     grid.removeEventListener('lostpointercapture', onUp);
     try { if (grid.hasPointerCapture(pid)) grid.releasePointerCapture(pid); } catch {}
     document.body.classList.remove('panning');
+    if (boardViewRaf) { cancelAnimationFrame(boardViewRaf); boardViewRaf = 0; }
+    panCachedRect = null;
+    applyBoardView();
+    markCanvasMoving(100);
   };
   activePanCancel = onUp;
   grid.addEventListener('pointermove', onMove);
@@ -4127,7 +4176,8 @@ grid.addEventListener('wheel', (e) => {
       const dx = e.shiftKey ? e.deltaY : e.deltaX;
       const dy = e.shiftKey ? 0 : e.deltaY;
       board.panX -= dx; board.panY -= dy;
-      applyBoardView();
+      markCanvasMoving(140);
+      scheduleBoardView();
     }
   } else if (e.ctrlKey || wheelZooms) {
     e.preventDefault();
@@ -5438,8 +5488,8 @@ function addImageTile(filePath, state = {}, at = null) {
       [tile.crop && tile.crop.guessed ? 'Reset crop (Miro\'s crop position was guessed)' : 'Reset crop', () => resetCrop(tile), !tile.crop],
       ...stackMenuItems(tile),
       lockMenuItem(tile),
-      [REVEAL_LABEL, async () => { if (!(await window.api.showInExplorer(tile.path))) setStatus('File not found: ' + tile.path); }],
       ['Remove', () => removeTile(tile)],
+      ...(tile.path ? [[REVEAL_LABEL, async () => { if (!(await window.api.showInExplorer(tile.path))) setStatus('File not found: ' + tile.path); }]] : []),
     ]);
   });
   el.querySelector('.remove').addEventListener('click', () => removeTile(tile));
@@ -11422,18 +11472,118 @@ async function applySession(data, veil) {
   return { loaded: data.videos.length, missing };
 }
 
+function updateBoardLockUI() {
+  const b = document.getElementById('btn-board-lock');
+  if (!b) return;
+  const locked = !!boardPassword;
+  b.classList.toggle('locked', locked);
+  b.title = locked
+    ? 'Board is password-protected (save location hidden) — click to change or remove password'
+    : 'Board password: lock this board with a password and hide its save location';
+}
+
+function askBoardPassword({ mode = 'unlock', title = 'Board password', note = '', confirm = false, allowRemove = false, okLabel = 'OK', error = '' } = {}) {
+  return new Promise((resolve) => {
+    const modal = document.getElementById('pw-modal');
+    const form = document.getElementById('pw-form');
+    const titleEl = document.getElementById('pw-title');
+    const noteEl = document.getElementById('pw-note');
+    const input = document.getElementById('pw-input');
+    const conf = document.getElementById('pw-confirm');
+    const errEl = document.getElementById('pw-err');
+    const rmBtn = document.getElementById('pw-remove');
+    const cancelBtn = document.getElementById('pw-cancel');
+    const okBtn = document.getElementById('pw-ok');
+    if (!modal || !form || !input) return resolve(null);
+
+    titleEl.textContent = title;
+    noteEl.textContent = note;
+    input.value = '';
+    conf.value = '';
+    conf.hidden = !confirm;
+    conf.required = !!confirm;
+    errEl.textContent = error;
+    errEl.hidden = !error;
+    rmBtn.hidden = !allowRemove;
+    okBtn.textContent = okLabel;
+    modal.hidden = false;
+    setTimeout(() => input.focus(), 10);
+
+    const cleanup = () => {
+      modal.hidden = true;
+      form.removeEventListener('submit', onSubmit);
+      cancelBtn.removeEventListener('click', onCancel);
+      rmBtn.removeEventListener('click', onRemove);
+      window.removeEventListener('keydown', onKey, true);
+    };
+    const onCancel = () => { cleanup(); resolve(null); };
+    const onRemove = () => { cleanup(); resolve({ remove: true }); };
+    const onKey = (e) => {
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); onCancel(); }
+    };
+    const onSubmit = (e) => {
+      e.preventDefault();
+      const pw = input.value;
+      if (!pw) { errEl.textContent = 'Enter a password.'; errEl.hidden = false; input.focus(); return; }
+      if (confirm && pw !== conf.value) { errEl.textContent = 'Passwords do not match.'; errEl.hidden = false; conf.focus(); return; }
+      cleanup();
+      resolve({ password: pw });
+    };
+    form.addEventListener('submit', onSubmit);
+    cancelBtn.addEventListener('click', onCancel);
+    rmBtn.addEventListener('click', onRemove);
+    window.addEventListener('keydown', onKey, true);
+  });
+}
+
+{
+  const lockBtn = document.getElementById('btn-board-lock');
+  if (lockBtn && !IS_VIEW) {
+    lockBtn.addEventListener('click', async () => {
+      const hasPw = !!boardPassword;
+      const res = await askBoardPassword({
+        title: hasPw ? 'Manage board password' : 'Set board password',
+        note: hasPw
+          ? 'This board is encrypted with AES-256-GCM and its save location is hidden. Enter a new password to change it, or remove protection.'
+          : 'Encrypts the saved .mvp file with AES-256-GCM and hides where this board is saved inside Ozy.',
+        confirm: true,
+        allowRemove: hasPw,
+        okLabel: hasPw ? 'Change password' : 'Lock board',
+      });
+      if (!res) return;
+      if (res.remove) {
+        boardPassword = '';
+        updateBoardLockUI();
+        if (sessionPath) await saveSession();
+        else setStatus('Password removed', 3500);
+        return;
+      }
+      boardPassword = res.password;
+      updateBoardLockUI();
+      if (sessionPath) await saveSession();
+      else setStatus('Password set — save this board to encrypt it', 4000);
+    });
+  }
+}
+
 async function saveSessionAs() {
   if (!tiles.length) { setStatus('Nothing to save – add some videos first.'); return; }
-  const p = await window.api.saveSessionAs(collectSession());
-  if (p) { sessionPath = p; rememberSession(p); updateChrome(); logUi('info', 'session saved as', { path: p, tiles: tiles.length }); setStatus(`Saved ${p}`); }
+  const p = await window.api.saveSessionAs(collectSession(), boardPassword);
+  if (p) {
+    sessionPath = p;
+    rememberSession(p, { locked: !!boardPassword });
+    updateChrome();
+    logUi('info', 'session saved as', boardPassword ? { locked: true, tiles: tiles.length } : { path: p, tiles: tiles.length });
+    setStatus(boardPassword ? 'Saved locked board' : `Saved ${p}`);
+  }
 }
 
 async function saveSession() {
   if (!sessionPath) return saveSessionAs();
-  await window.api.saveSessionTo(sessionPath, collectSession());
-  rememberSession(sessionPath);
-  logUi('info', 'session saved', { path: sessionPath, tiles: tiles.length });
-  setStatus(`Saved ${sessionPath}`);
+  await window.api.saveSessionTo(sessionPath, collectSession(), boardPassword);
+  rememberSession(sessionPath, { locked: !!boardPassword });
+  logUi('info', 'session saved', boardPassword ? { locked: true, tiles: tiles.length } : { path: sessionPath, tiles: tiles.length });
+  setStatus(boardPassword ? 'Saved locked board' : `Saved ${sessionPath}`);
 }
 
 async function openSession(filePath) {
@@ -11445,13 +11595,34 @@ async function openSession(filePath) {
     return;
   }
   if (!r) return;
+  let data = r.data;
+  let usedPw = '';
+  if (r.encrypted) {
+    let err = '';
+    while (true) {
+      const ans = await askBoardPassword({
+        title: 'Unlock board',
+        note: `Enter the password to open "${basename(r.filePath || 'board').replace(/\.mvp$/i, '')}".`,
+        okLabel: 'Unlock',
+        error: err,
+      });
+      if (!ans) return;
+      try {
+        data = await window.api.unlockSession(r.envelope, ans.password);
+        usedPw = ans.password;
+        break;
+      } catch (e) {
+        err = (e && e.message && /incorrect/i.test(e.message)) ? 'Incorrect password. Try again.' : 'Could not unlock board.';
+      }
+    }
+  }
   const veil = loadVeil.begin(basename(r.filePath || 'session').replace(/\.mvp$/i, ''));
   try {
-    // const { loaded, missing } = await applySession(r.data); // (before 2026-11-19)
-    const { loaded, missing } = await applySession(r.data, veil);
+    const { loaded, missing } = await applySession(data, veil);
     loadVeil.watch(veil); // stays up until what is on screen has loaded
     sessionPath = r.filePath;
-    rememberSession(r.filePath);
+    boardPassword = usedPw;
+    rememberSession(r.filePath, { locked: !!usedPw });
     updateChrome();
     setStatus(missing ? `Opened ${loaded} videos – ${missing} file(s) missing` : `Opened ${loaded} videos`, missing ? 10000 : 4000);
   } catch (e) {
@@ -11521,9 +11692,9 @@ const loadVeil = (() => {
 // as; listed under Open session ▾ and, three of them, on the empty board. A view window
 // (window.OZY_VIEW set) can't open sessions, so it shows neither.
 const RECENT_CI = navigator.platform.startsWith('Win'); // Windows paths are case-insensitive
-function rememberSession(p) {
+function rememberSession(p, { locked = false } = {}) {
   if (!p || !settings) return;
-  settings.recentSessions = Recent.push(settings.recentSessions, p, Date.now(), { max: 10, caseInsensitive: RECENT_CI });
+  settings.recentSessions = Recent.push(settings.recentSessions, p, Date.now(), { max: 10, caseInsensitive: RECENT_CI, locked: !!locked });
   saveSettings();
   renderEmptyRecent();
 }
@@ -11542,8 +11713,9 @@ async function renderRecentMenu() {
   if (!items.length) { const d = document.createElement('div'); d.className = 'menu-note'; d.textContent = 'No recent sessions'; recentList.appendChild(d); return; }
   items.forEach((e, i) => {
     const row = document.createElement('div'); row.className = 'recent-row' + (exists[i] ? '' : ' missing');
-    const b = document.createElement('button'); b.className = 'recent-name'; b.textContent = basename(e.path); b.title = e.path + (exists[i] ? '' : '\n(not found)');
-    b.addEventListener('click', () => { recentList.hidden = true; openRecent(e.path); });
+    const isLocked = !!e.locked;
+    const b = document.createElement('button'); b.className = 'recent-name'; b.textContent = basename(e.path); b.title = (isLocked ? '' : e.path) + (exists[i] ? '' : (isLocked ? '(not found)' : '\n(not found)'));
+    b.addEventListener('click', () => { recentList.hidden = true; openRecent(e.path, isLocked); });
     const x = document.createElement('button'); x.className = 'recent-forget'; x.textContent = '✕'; x.title = 'Forget this one';
     x.addEventListener('click', (ev) => { ev.stopPropagation(); forgetRecent(e.path); renderRecentMenu(); });
     row.append(b, x); recentList.appendChild(row);
@@ -11552,8 +11724,8 @@ async function renderRecentMenu() {
   clear.addEventListener('click', () => { settings.recentSessions = []; saveSettings(); recentList.hidden = true; renderEmptyRecent(); });
   recentList.appendChild(clear);
 }
-async function openRecent(p) {
-  if (!(await window.api.fileExists(p).catch(() => false))) { setStatus(`Not found: ${p} (✕ in Open session ▾ forgets it)`, 8000); return; }
+async function openRecent(p, isLocked = false) {
+  if (!(await window.api.fileExists(p).catch(() => false))) { setStatus(isLocked ? 'Locked board not found (✕ in Open session ▾ forgets it)' : `Not found: ${p} (✕ in Open session ▾ forgets it)`, 8000); return; }
   await openSession(p);
 }
 function renderEmptyRecent() {
@@ -11593,7 +11765,8 @@ function renderEmptyRecent() {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'empty-recent-btn';
-    btn.title = e.path;
+    const isLocked = !!e.locked;
+    btn.title = isLocked ? '' : e.path;
     const ico = document.createElement('span');
     ico.className = 'empty-recent-ico';
     ico.textContent = '◫';
@@ -11602,15 +11775,18 @@ function renderEmptyRecent() {
     const nm = document.createElement('div');
     nm.className = 'empty-recent-name';
     nm.textContent = basename(e.path).replace(/\.mvp$/i, '');
-    const dir = document.createElement('div');
-    dir.className = 'empty-recent-path';
-    dir.textContent = Sources.parentDir(e.path) || e.path;
-    meta.append(nm, dir);
+    meta.append(nm);
+    if (!isLocked) {
+      const dir = document.createElement('div');
+      dir.className = 'empty-recent-path';
+      dir.textContent = Sources.parentDir(e.path) || e.path;
+      meta.append(dir);
+    }
     const arr = document.createElement('span');
     arr.className = 'empty-recent-arrow';
     arr.textContent = '→';
     btn.append(ico, meta, arr);
-    btn.addEventListener('click', () => openRecent(e.path));
+    btn.addEventListener('click', () => openRecent(e.path, isLocked));
     list.appendChild(btn);
   }
   el.appendChild(list);
@@ -11710,7 +11886,7 @@ document.getElementById('btn-clear').addEventListener('click', () => {
   if (!tiles.length) { setStatus('Board is already empty'); return; }
   if (!confirm(`Remove all ${tiles.length} video${tiles.length === 1 ? '' : 's'} from the board?`)) return;
   clearAll(); // removes tiles, dissolves groups, clears undo history
-  sessionPath = null; updateChrome(); setStatus('Board cleared');
+  sessionPath = null; boardPassword = ''; updateChrome(); setStatus('Board cleared');
 });
 // ---------- App ▾ menu and the update banner ----------
 // The installed Windows build updates itself; the portable exe, Mac and dev runs are told a newer

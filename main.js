@@ -456,7 +456,8 @@ function defaultSessionDir() {
   return '';
 }
 
-ipcMain.handle('save-session-as', async (_e, data) => {
+const BoardLock = require('./lib/boardlock');
+ipcMain.handle('save-session-as', async (_e, data, password) => {
   const dir = defaultSessionDir();
   const r = await dialog.showSaveDialog(win, {
     title: 'Save session',
@@ -464,13 +465,19 @@ ipcMain.handle('save-session-as', async (_e, data) => {
     filters: [{ name: 'Ozy Multi Media Player session', extensions: ['mvp'] }],
   });
   if (r.canceled || !r.filePath) return null;
-  fs.writeFileSync(r.filePath, JSON.stringify(data, null, 2), 'utf8');
+  const payload = password ? BoardLock.encryptSession(data, password) : data;
+  fs.writeFileSync(r.filePath, JSON.stringify(payload, null, password ? 0 : 2), 'utf8');
   return r.filePath;
 });
 
-ipcMain.handle('save-session-to', async (_e, filePath, data) => {
-  fs.writeFileSync(filePath, JSON.stringify(data, null, 2), 'utf8');
+ipcMain.handle('save-session-to', async (_e, filePath, data, password) => {
+  const payload = password ? BoardLock.encryptSession(data, password) : data;
+  fs.writeFileSync(filePath, JSON.stringify(payload, null, password ? 0 : 2), 'utf8');
   return filePath;
+});
+
+ipcMain.handle('unlock-session', (_e, envelope, password) => {
+  return BoardLock.decryptSession(envelope, password);
 });
 
 ipcMain.handle('load-session', async (_e, filePath) => {
@@ -489,7 +496,11 @@ ipcMain.handle('load-session', async (_e, filePath) => {
   // The .mvp itself can be on a share that no longer answers, so this is guarded too.
   const raw = await guardedReadFile(filePath, 'utf8');
   if (raw === null) throw new Error(`Could not read ${filePath}`);
-  const data = JSON.parse(String(raw).replace(/^﻿/, ''));
+  const data = JSON.parse(String(raw).replace(/^\uFEFF/, ''));
+  if (BoardLock.isEncrypted(data)) {
+    log('info', 'encrypted session read', { bytes: String(raw).length });
+    return { filePath, encrypted: true, envelope: data };
+  }
   log('info', 'session read', { path: filePath, version: data && data.version, videos: Array.isArray(data && data.videos) ? data.videos.length : 0, bytes: String(raw).length });
   return { filePath, data };
 });
@@ -856,8 +867,27 @@ ipcMain.handle('web-thumb', async (_e, id) => {
 const Settings = require('./lib/settings');
 const Sources = require('./lib/sources');
 const settingsPath = () => path.join(app.getPath('userData'), 'settings.json');
+function peekSessionEncrypted(filePath) {
+  let fd;
+  try {
+    fd = fs.openSync(filePath, 'r');
+    const buf = Buffer.alloc(128);
+    const n = fs.readSync(fd, buf, 0, buf.length, 0);
+    return buf.subarray(0, n).toString('utf8').replace(/^\uFEFF/, '').trimStart().startsWith('{"ozyEncrypted":true');
+  } catch { return false; }
+  finally { if (fd !== undefined) try { fs.closeSync(fd); } catch {} }
+}
 function readSettings() {
-  try { return Settings.merge(JSON.parse(fs.readFileSync(settingsPath(), 'utf8').replace(/^﻿/, ''))); }
+  try {
+    const s = Settings.merge(JSON.parse(fs.readFileSync(settingsPath(), 'utf8').replace(/^\uFEFF/, '')));
+    // Auto-detect encrypted recent boards on startup so their folder paths never flash even if saved before locked tracking existed
+    if (Array.isArray(s.recentSessions)) {
+      for (const e of s.recentSessions) {
+        if (e && !e.locked && e.path && peekSessionEncrypted(e.path)) e.locked = true;
+      }
+    }
+    return s;
+  }
   catch { return Settings.defaults(); }
 }
 ipcMain.handle('get-settings', () => readSettings());

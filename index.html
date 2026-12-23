@@ -78,6 +78,7 @@
         </div>
         <button id="btn-save" class="ib" data-icon="save" title="Save (Ctrl+S). Right-click: Save as… (Ctrl+Shift+S)"></button>
         <button id="btn-save-as" class="ib" data-icon="saveas" title="Save this board as a new file, leaving the current one untouched (Ctrl+Shift+S)"></button>
+        <button id="btn-board-lock" class="ib" data-icon="lock" title="Board password: lock this board with a password and hide its save location"></button>
         <button id="btn-clear" class="ib" data-icon="trash" title="Clear board: remove everything (asks first)"></button>
         <span class="hud-sep"></span>
         <div class="menu" id="app-menu">
@@ -872,6 +873,22 @@
         <button id="gdoc-cancel" type="button" style="margin-left:auto">Cancel</button>
       </div>
     </div>
+  </div>
+
+  <div id="pw-modal" class="pw-modal" hidden>
+    <form id="pw-form" class="pw-dialog" autocomplete="off">
+      <div id="pw-title" class="pw-title">Board password</div>
+      <div id="pw-note" class="pw-note"></div>
+      <input id="pw-input" class="pw-input" type="password" placeholder="Enter password" autocomplete="new-password" required>
+      <input id="pw-confirm" class="pw-input" type="password" placeholder="Confirm password" autocomplete="new-password" hidden>
+      <div id="pw-err" class="pw-err" hidden></div>
+      <div class="pw-actions">
+        <button type="button" id="pw-remove" class="pw-btn pw-danger" hidden>Remove password</button>
+        <span class="pw-spacer"></span>
+        <button type="button" id="pw-cancel" class="pw-btn">Cancel</button>
+        <button type="submit" id="pw-ok" class="pw-btn pw-primary">Lock</button>
+      </div>
+    </form>
   </div>
 
   <script src="lib/favorites.js"></script>

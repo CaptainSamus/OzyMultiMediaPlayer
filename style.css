@@ -1223,6 +1223,40 @@ body.mode-board.board-light #grid { background-color: #f3f3f1; background-image:
 /* while the board moves it is slid as one layer, redrawn sharp once it stops (app.js applyBoardView) */
 /* DISABLED (2026-11-06): a board this big as one layer was slower, not faster (Chromium drew it whole)
 body.mode-board #canvas.moving { will-change: transform; }
+/* Board password lock button & modal */
+#btn-board-lock.locked { color: #ffd43b; border-color: rgba(255, 212, 59, 0.55); background: rgba(255, 212, 59, 0.14); }
+.pw-modal {
+  position: fixed; inset: 0; z-index: 9500;
+  display: flex; align-items: center; justify-content: center;
+  background: rgba(8, 8, 12, 0.68); backdrop-filter: blur(8px);
+}
+.pw-modal[hidden] { display: none; }
+.pw-dialog {
+  width: min(360px, calc(100vw - 32px));
+  display: flex; flex-direction: column; gap: 10px;
+  padding: 18px 20px; border-radius: 12px;
+  background: #1d1d24; border: 1px solid #353542; color: #f0f0f5;
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.6);
+}
+.pw-title { font-size: 15px; font-weight: 700; }
+.pw-note { font-size: 12px; line-height: 1.45; color: #a7a7b5; }
+.pw-input {
+  width: 100%; box-sizing: border-box; padding: 9px 11px; border-radius: 7px;
+  border: 1px solid #3d3d4a; background: #14141a; color: #fff; font: inherit; outline: none;
+}
+.pw-input:focus { border-color: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 28%, transparent); }
+.pw-err { font-size: 12px; color: #ff6b6b; }
+.pw-actions { display: flex; align-items: center; gap: 8px; margin-top: 4px; }
+.pw-spacer { flex: 1 1 auto; }
+.pw-btn {
+  padding: 6px 12px; border-radius: 7px; border: 1px solid #3b3b47;
+  background: #272730; color: #e8e8f0; font: inherit; font-size: 12px; cursor: pointer;
+}
+.pw-btn:hover { background: #32323d; }
+.pw-btn.pw-primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+.pw-btn.pw-primary:hover { filter: brightness(1.08); }
+.pw-btn.pw-danger { border-color: rgba(255, 92, 92, 0.45); color: #ff8080; background: rgba(255, 92, 92, 0.12); }
+.pw-btn.pw-danger:hover { background: rgba(255, 92, 92, 0.22); }
 */
 /* hundreds of soft shadows are most of what it costs to draw the board: plain edges instead (a favorite keeps its ring) */
 body.mode-board.many-tiles .tile:not(.favorite) { box-shadow: none; }

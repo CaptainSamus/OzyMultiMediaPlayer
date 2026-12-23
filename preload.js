@@ -9,9 +9,10 @@ ipcRenderer.on('media-base', (_e, base) => { mediaBase = base || ''; });
 
 contextBridge.exposeInMainWorld('api', {
   pickVideos: () => ipcRenderer.invoke('pick-videos'),
-  saveSessionAs: (data) => ipcRenderer.invoke('save-session-as', data),
-  saveSessionTo: (filePath, data) => ipcRenderer.invoke('save-session-to', filePath, data),
+  saveSessionAs: (data, password) => ipcRenderer.invoke('save-session-as', data, password || ''),
+  saveSessionTo: (filePath, data, password) => ipcRenderer.invoke('save-session-to', filePath, data, password || ''),
   loadSession: (filePath) => ipcRenderer.invoke('load-session', filePath || null),
+  unlockSession: (envelope, password) => ipcRenderer.invoke('unlock-session', envelope, password || ''),
   fileExists: (p) => ipcRenderer.invoke('file-exists', p),
   forgetDeadPaths: () => ipcRenderer.send('forget-dead-paths'),
   // a drive or share that answered too slowly has answered after all
