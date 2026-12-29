@@ -2623,7 +2623,19 @@ async function commitLineUp(g, followers) {
 }
 
 // ---------- marker colours ----------
-const MARKER_COLORS = Groups.PALETTE;
+const MARKER_COLORS = {
+  ...Groups.PALETTE,
+  cyan: '#22d3ee',
+  teal: '#14b8a6',
+  lime: '#a3e635',
+  gold: '#f59e0b',
+  amber: '#fbbf24',
+  coral: '#fb7185',
+  magenta: '#e879f9',
+  violet: '#8b5cf6',
+  indigo: '#6366f1',
+  silver: '#cbd5e1',
+};
 const MARKER_KEYS = Object.keys(MARKER_COLORS);
 const nextMarkerColor = (c) => MARKER_KEYS[(MARKER_KEYS.indexOf(c) + 1) % MARKER_KEYS.length];
 
@@ -2702,7 +2714,7 @@ function renderTimeline() {
       const tcR = document.createElement('span'); tcR.className = 'tl-tc right'; tcR.textContent = Frames.format(lane.end, 0, effectiveFps(m.tile), layout.timeDisplay).split(' / ')[0];
       block.append(tcL, tcR); row.appendChild(block);
       for (const b of m.tile.bookmarks) {
-        const mk = document.createElement('div'); mk.className = 'tl-mk'; mk.style.background = MARKER_COLORS[b.color];
+        const mk = document.createElement('div'); mk.className = b.special ? 'tl-mk special' : 'tl-mk'; const mc = MARKER_COLORS[b.color] || '#ffd166'; mk.style.background = mc; mk.style.setProperty('--mk-color', mc);
         mk.style.left = Timeline.xFor(Groups.toGroup(m, b.t), end, width) + 'px'; mk.title = `${b.label || ''} ${fmtTime(b.t)}`.trim();
         mk.addEventListener('click', (e) => { e.stopPropagation(); tlSeek(model, Groups.toGroup(m, b.t)); });
         row.appendChild(mk);
@@ -2715,7 +2727,7 @@ function renderTimeline() {
   const mkEl = tlQ('.tl-markers'); mkEl.textContent = '';
   for (const m of model.members) for (const b of m.tile.bookmarks) {
     // several videos: colour by video so you can tell whose marker it is; one video: the bookmark's own colour
-    const mk = document.createElement('div'); mk.className = 'tl-mk'; mk.style.background = multi ? tileColor(m.tile) : MARKER_COLORS[b.color];
+    const mk = document.createElement('div'); mk.className = b.special ? 'tl-mk special' : 'tl-mk'; const mc = multi ? tileColor(m.tile) : (MARKER_COLORS[b.color] || '#ffd166'); mk.style.background = mc; mk.style.setProperty('--mk-color', mc);
     mk.style.left = Timeline.xFor(Groups.toGroup(m, b.t), end, width) + 'px';
     mk.title = `${tileName(m.tile)}: ${b.label || fmtTime(b.t)}  (right-click to delete, Shift-right-click to recolour)`;
     mk.addEventListener('pointerdown', (e) => e.stopPropagation()); // don't start a bar scrub
@@ -4192,19 +4204,21 @@ function parseBookmarks(list) {
   if (!Array.isArray(list)) return [];
   return list
     .filter((b) => b && isFinite(Number(b.t)) && Number(b.t) >= 0)
-    .map((b) => ({ t: Number(b.t), label: typeof b.label === 'string' ? b.label : '', color: MARKER_KEYS.includes(b.color) ? b.color : 'yellow' }))
+    .map((b) => ({ t: Number(b.t), label: typeof b.label === 'string' ? b.label : '', color: MARKER_KEYS.includes(b.color) ? b.color : 'yellow', ...(b.special ? { special: true } : {}) }))
     .sort((a, b) => a.t - b.t);
 }
 // Markers on the tile's scrub bar, the 🔖 list panel, and tile.addBookmark / jumpBookmark /
 // refreshBookmarks. pb gives the time and duration; tile.seekTo(t) jumps (and tells a synced group).
 function attachBookmarks(tile, el, pb) {
   const bmAddBtn = el.querySelector('.bm-add');
+  const bmSpecialAddBtn = el.querySelector('.bm-special-add');
   const bmListBtn = el.querySelector('.bm-list');
   const bmCount = el.querySelector('.bm-count');
   const markersEl = el.querySelector('.markers');
   const bmPanel = el.querySelector('.bm-panel');
+  let openPaletteBm = null;
   const seekTo = (t) => tile.seekTo(t);
-  const bmTitle = (b) => (b.label ? `${b.label} · ${fmtTime(b.t)}` : fmtTime(b.t));
+  const bmTitle = (b) => `${b.special ? '\u2605 ' : ''}${b.label ? `${b.label} \u00b7 ${fmtTime(b.t)}` : fmtTime(b.t)}`;
   const renderMarkers = () => {
     markersEl.textContent = '';
     bmCount.textContent = String(tile.bookmarks.length);
@@ -4212,10 +4226,12 @@ function attachBookmarks(tile, el, pb) {
     if (!pb.duration) return;
     for (const b of tile.bookmarks) {
       const m = document.createElement('div');
-      m.className = 'marker';
-      m.style.left = (clamp(b.t / pb.duration, 0, 1) * 100).toFixed(3) + '%';
-      m.style.background = MARKER_COLORS[b.color];
-      m.title = bmTitle(b) + '  (right-click to delete, Shift-right-click to recolour)';
+      const mc = MARKER_COLORS[b.color] || '#ffd166';
+      m.className = b.special ? 'marker special' : 'marker';
+      m.style.left = `${(b.t / pb.duration) * 100}%`;
+      m.style.background = mc;
+      m.style.setProperty('--mk-color', mc);
+      m.title = `${bmTitle(b)}  (click to jump, right-click to delete, Shift-right-click to recolour)`;
       m.addEventListener('click', (e) => { e.stopPropagation(); seekTo(b.t); });
       m.addEventListener('contextmenu', (e) => {
         e.preventDefault(); e.stopPropagation();
@@ -4237,8 +4253,10 @@ function attachBookmarks(tile, el, pb) {
     head.appendChild(addBtn);
     bmPanel.appendChild(head);
     for (const b of tile.bookmarks) {
+      const mc = MARKER_COLORS[b.color] || '#ffd166';
       const row = document.createElement('div');
-      row.className = 'bm-row';
+      row.className = b.special ? 'bm-row special' : 'bm-row';
+      row.style.setProperty('--mk-color', mc);
       const go = document.createElement('button');
       go.className = 'bm-time';
       go.textContent = fmtTime(b.t);
@@ -4247,38 +4265,65 @@ function attachBookmarks(tile, el, pb) {
       const label = document.createElement('input');
       label.className = 'bm-label';
       label.type = 'text';
-      label.placeholder = 'name this bookmark…';
+      label.placeholder = 'name this bookmark\u2026';
       label.value = b.label;
       label.addEventListener('input', () => { b.label = label.value; renderMarkers(); });
       label.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === 'Escape') label.blur(); e.stopPropagation(); });
+      const star = document.createElement('button');
+      star.className = b.special ? 'bm-star active' : 'bm-star';
+      star.textContent = b.special ? '\u2605' : '\u2606';
+      star.title = b.special ? 'Special glowing marker (click to make normal)' : 'Make special glowing marker';
+      star.addEventListener('click', () => { if (b.special) delete b.special; else b.special = true; refreshBookmarks(); });
       const del = document.createElement('button');
       del.className = 'bm-del';
-      del.textContent = '✕';
+      del.textContent = '\u2715';
       del.title = 'Delete bookmark';
       del.addEventListener('click', () => deleteBookmark(b));
       const sw = document.createElement('button');
       sw.className = 'bm-color';
-      sw.title = 'Click to change colour';
-      sw.style.background = MARKER_COLORS[b.color];
-      sw.addEventListener('click', () => { b.color = nextMarkerColor(b.color); refreshBookmarks(); });
-      row.append(sw, go, label, del);
+      sw.title = 'Click to pick a colour (Shift+click to cycle)';
+      sw.style.background = mc;
+      sw.addEventListener('click', (e) => {
+        if (e.shiftKey) { b.color = nextMarkerColor(b.color); refreshBookmarks(); return; }
+        openPaletteBm = openPaletteBm === b ? null : b;
+        renderPanel();
+      });
+      row.append(sw, star, go, label, del);
       bmPanel.appendChild(row);
+      if (openPaletteBm === b) {
+        const pal = document.createElement('div');
+        pal.className = 'bm-palette';
+        for (const key of MARKER_KEYS) {
+          const dot = document.createElement('button');
+          dot.className = key === b.color ? 'bm-swatch active' : 'bm-swatch';
+          dot.style.background = MARKER_COLORS[key];
+          dot.title = key;
+          dot.addEventListener('click', () => { b.color = key; openPaletteBm = null; refreshBookmarks(); });
+          pal.appendChild(dot);
+        }
+        bmPanel.appendChild(pal);
+      }
     }
   };
   const refreshBookmarks = () => { renderMarkers(); if (!bmPanel.classList.contains('hidden')) renderPanel(); renderTimeline(); };
   tile.refreshBookmarks = refreshBookmarks;
-  const addBookmark = (t = pb.time) => {
+  const addBookmark = (t = pb.time, { special = false, color = special ? 'gold' : 'yellow' } = {}) => {
     if (!isFinite(t)) return;
-    // don't stack two bookmarks on the same frame
-    if (tile.bookmarks.some((b) => Math.abs(b.t - t) < 0.05)) { setStatus('Bookmark already exists at ' + fmtTime(t)); return; }
-    tile.bookmarks.push({ t, label: '', color: 'yellow' });
+    const existing = tile.bookmarks.find((b) => Math.abs(b.t - t) < 0.05);
+    if (existing) {
+      if (special && !existing.special) { existing.special = true; refreshBookmarks(); setStatus(`Promoted to special bookmark at ${fmtTime(t)}`); return; }
+      setStatus('Bookmark already exists at ' + fmtTime(t));
+      return;
+    }
+    tile.bookmarks.push({ t, label: '', color: MARKER_KEYS.includes(color) ? color : 'yellow', ...(special ? { special: true } : {}) });
     tile.bookmarks.sort((a, b) => a.t - b.t);
     refreshBookmarks();
-    setStatus(`Bookmark added at ${fmtTime(t)} – ${tileName(tile)}`);
+    setStatus(`${special ? 'Special bookmark' : 'Bookmark'} added at ${fmtTime(t)} \u2013 ${tileName(tile)}`);
   };
   const deleteBookmark = (b) => {
     const i = tile.bookmarks.indexOf(b);
     if (i >= 0) tile.bookmarks.splice(i, 1);
+    if (openPaletteBm === b) openPaletteBm = null;
     refreshBookmarks();
   };
   const jumpBookmark = (dir) => {
@@ -4293,14 +4338,16 @@ function attachBookmarks(tile, el, pb) {
   const togglePanel = (show = bmPanel.classList.contains('hidden')) => {
     bmPanel.classList.toggle('hidden', !show);
     el.classList.toggle('panel-open', show);
+    if (!show) openPaletteBm = null;
     if (show) renderPanel();
   };
   tile.addBookmark = addBookmark;
   tile.jumpBookmark = jumpBookmark;
 
   bmAddBtn.addEventListener('click', () => addBookmark());
+  if (bmSpecialAddBtn) bmSpecialAddBtn.addEventListener('click', () => addBookmark(pb.time, { special: true }));
   bmListBtn.addEventListener('click', () => togglePanel());
-  for (const b of [bmAddBtn, bmListBtn]) b.addEventListener('dblclick', (e) => e.stopPropagation());
+  for (const b of [bmAddBtn, bmSpecialAddBtn, bmListBtn].filter(Boolean)) b.addEventListener('dblclick', (e) => e.stopPropagation());
   bmPanel.addEventListener('pointerdown', (e) => e.stopPropagation());
   bmPanel.addEventListener('dblclick', (e) => e.stopPropagation());
   bmPanel.addEventListener('wheel', (e) => e.stopPropagation(), { passive: true });
@@ -12203,6 +12250,15 @@ function setWheelZoom(on) {
 }
 wheelZoomEl.addEventListener('change', () => setWheelZoom(wheelZoomEl.checked));
 
+const specialBmBtnEl = document.getElementById('special-bm-btn');
+function setSpecialBmBtn(on) {
+  settings.specialBookmarkBtn = on !== false;
+  if (specialBmBtnEl) specialBmBtnEl.checked = settings.specialBookmarkBtn;
+  document.body.classList.toggle('hide-special-bm-btn', !settings.specialBookmarkBtn);
+  saveSettings();
+}
+if (specialBmBtnEl) specialBmBtnEl.addEventListener('change', () => setSpecialBmBtn(specialBmBtnEl.checked));
+
 zoomEl.addEventListener('input', () => {
   if (isBoard()) zoomAtCenter(sliderToZoom(Number(zoomEl.value)));
   else { noteGalleryScaleChange(); setGalleryScale(sliderToScale(Number(zoomEl.value))); }
@@ -13556,6 +13612,8 @@ window.api.getSettings().then((s) => {
 // the toggles and fields that show a setting; at startup, and when another window saved settings
 function applySettingsToUi() {
   wheelZoomEl.checked = !!settings.wheelZoom;
+  if (specialBmBtnEl) specialBmBtnEl.checked = settings.specialBookmarkBtn !== false;
+  document.body.classList.toggle('hide-special-bm-btn', settings.specialBookmarkBtn === false);
   setLinked(!!settings.pushNeighbours); // Push neighbours (off as standard)
   optOffscreen.checked = settings.pauseOffscreen;
   applyLoadStrip(); // the strip and its height come back as they were left
@@ -14170,7 +14228,7 @@ window.addEventListener('keydown', (e) => {
     if (e.key === 'ArrowRight' && h.seekBy) { e.preventDefault(); h.seekBy(big); return; }
     if (e.key === 'ArrowUp' && h.setVolume) { e.preventDefault(); h.setVolume(Math.round(h.volume * 100) + 5); return; }
     if (e.key === 'ArrowDown' && h.setVolume) { e.preventDefault(); h.setVolume(Math.round(h.volume * 100) - 5); return; }
-    if (key === 'b' && h.addBookmark) { h.addBookmark(); return; }
+    if (key === 'b' && h.addBookmark) { h.addBookmark(undefined, e.shiftKey ? { special: true } : {}); return; }
     if (e.key === '[' && h.jumpBookmark) { h.jumpBookmark(-1); return; }
     if (e.key === ']' && h.jumpBookmark) { h.jumpBookmark(1); return; }
     if (key === 'k' && h.togglePlay) { h.togglePlay(); return; }
@@ -14736,7 +14794,7 @@ function addReelToBoard(reel) {
     }
     layoutTiles();
     if (wasEmpty && tiles.length) scheduleFit();
-    if (isBoard() && !targetFrame) setSelection(added);
+    if (isBoard() && !targetFrame) { clearSelection(); for (const x of added) setSelected(x, true); }
     markOnBoard();
     setStatus(targetFrame
       ? `Added ${added.length} Instagram photo${added.length === 1 ? '' : 's'} into #${targetFrame.frame.tag} frame`
@@ -14752,7 +14810,7 @@ function addReelToBoard(reel) {
   }
   layoutTiles();
   if (wasEmpty && tiles.length) scheduleFit();
-  if (isBoard() && !targetFrame) setSelection([t]);
+  if (isBoard() && !targetFrame) selectOnly(t);
   markOnBoard();
   renderTimeline();
   setTimeout(applyLiveBudget, 0);

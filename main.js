@@ -2489,17 +2489,22 @@ function reelsBroadcast(store = null) {
 function reelsQueueUrls(urls, lastMsgId = '') {
   let store = reelsReadStore();
   let addedCount = 0;
+  let shouldPump = false;
   for (const url of urls) {
-    const res = Reels.upsertReel(store, { url, status: 'queued', addedAt: new Date().toISOString() });
+    const id = Reels.reelIdFromUrl(url);
+    const existing = store.reels.find((x) => x.id === id || x.url === url);
+    if (existing && (existing.status === 'ready' || existing.status === 'downloading')) continue;
+    const res = Reels.upsertReel(store, { url, status: 'queued', error: '', addedAt: new Date().toISOString() });
     store = res.store;
     if (res.added) addedCount++;
+    shouldPump = true;
   }
   if (lastMsgId) store = { ...store, lastMessageId: lastMsgId };
-  if (addedCount > 0 || lastMsgId) {
+  if (shouldPump || lastMsgId) {
     reelsWriteStore(store);
     reelsBroadcast(store);
   }
-  if (addedCount > 0) reelsPumpDownloads();
+  if (shouldPump) reelsPumpDownloads();
   return { store, addedCount };
 }
 
@@ -2532,6 +2537,9 @@ async function reelsHandleNtfyLine(line) {
     const { addedCount } = reelsQueueUrls(urls, msg.msgId);
     if (addedCount > 0) log('info', 'reels received from phone', { added: addedCount });
     return addedCount;
+  }
+  if (msg.attachmentUrl) {
+    log('warn', 'reels attachment had no extractable Instagram URL', { msgId: msg.msgId || '', url: msg.attachmentUrl });
   }
   if (msg.msgId) {
     const store = reelsReadStore();
